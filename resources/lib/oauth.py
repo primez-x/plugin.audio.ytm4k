@@ -1,0 +1,337 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K - Google TV device OAuth and YouTube Data API v3 helpers.
+
+    The user supplies an OAuth client of type "TVs and Limited Input devices".
+    Credentials and tokens live in the store's 0600 credentials file.
+
+    Pure standard-library Python; zero Kodi imports. Both HTTP transports are
+    injectable so tests run offline:
+
+    - post_form(url, fields) -> dict: POST a form; return the JSON body, also
+      for OAuth error replies (Google sends device-flow states as 4xx JSON).
+    - get_json(url, headers, method='GET', body=None) -> dict: one Data API
+      call; return the JSON body ({} for an empty reply); raise OAuthError on
+      an HTTP error.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from models import normalize_track
+
+
+SCOPE = 'https://www.googleapis.com/auth/youtube'
+DEVICE_CODE_URL = 'https://oauth2.googleapis.com/device/code'
+TOKEN_URL = 'https://oauth2.googleapis.com/token'
+DATA_API_BASE = 'https://www.googleapis.com/youtube/v3/'
+
+DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
+DEFAULT_VERIFICATION_URL = 'https://www.google.com/device'
+REFRESH_MARGIN = 60
+PAGE_SIZE = 50
+TIMEOUT = 15
+PRIVACY_STATUSES = ('PRIVATE', 'PUBLIC', 'UNLISTED')
+# Data API placeholders for entries the signed-out player cannot play.
+_HIDDEN_TITLES = ('Private video', 'Deleted video')
+_HIDDEN_PRIVACY = ('private', 'privacyStatusUnspecified')
+_TOKEN_KEYS = ('access_token', 'refresh_token', 'expires_at', 'token_type')
+
+
+class OAuthError(Exception):
+    """OAuth or Data API failure; status holds the HTTP status when known."""
+
+    def __init__(self, message, status=0):
+        Exception.__init__(self, message)
+        self.status = status
+
+
+def _decode(raw):
+    try:
+        data = json.loads(raw.decode('utf-8')) if raw else {}
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise OAuthError('Invalid JSON response: %s' % exc)
+    if not isinstance(data, dict):
+        raise OAuthError('Unexpected JSON response')
+    return data
+
+
+def _default_post_form(url, fields):
+    request = urllib.request.Request(
+        url, data=urllib.parse.urlencode(fields).encode('utf-8'), method='POST',
+        headers={'Content-Type': 'application/x-www-form-urlencoded',
+                 'Accept': 'application/json'})
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return _decode(response.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            return _decode(exc.read())
+        except OAuthError:
+            raise OAuthError('HTTP %d from %s' % (exc.code, url), exc.code)
+    except OSError as exc:
+        raise OAuthError('Network error: %s' % exc)
+
+
+def _api_message(raw):
+    try:
+        error = json.loads(raw.decode('utf-8')).get('error')
+    except (AttributeError, ValueError, UnicodeDecodeError):
+        return ''
+    if isinstance(error, dict):
+        return str(error.get('message') or '')
+    return str(error or '')
+
+
+def _default_get_json(url, headers, method='GET', body=None):
+    headers = dict(headers, Accept='application/json')
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            return _decode(response.read())
+    except urllib.error.HTTPError as exc:
+        message = _api_message(exc.read()) or 'HTTP %d' % exc.code
+        raise OAuthError('Data API %s failed: %s' % (method, message), exc.code)
+    except OSError as exc:
+        raise OAuthError('Network error: %s' % exc)
+
+
+def _describe(reply):
+    error = str(reply.get('error') or 'unknown_error')
+    detail = str(reply.get('error_description') or '')
+    return '%s: %s' % (error, detail) if detail else error
+
+
+def _playlist_entry(entry):
+    """Map one Data API playlistItem to a raw track dict, or None if unplayable."""
+    if not isinstance(entry, dict):
+        return None
+    snippet = entry.get('snippet') or {}
+    details = entry.get('contentDetails') or {}
+    status = entry.get('status') or {}
+    video_id = details.get('videoId') or (snippet.get('resourceId') or {}).get('videoId')
+    owner = str(snippet.get('videoOwnerChannelTitle') or '')
+    if status.get('privacyStatus') in _HIDDEN_PRIVACY:
+        return None
+    if not owner and snippet.get('title') in _HIDDEN_TITLES:
+        return None
+    if owner.endswith(' - Topic'):
+        owner = owner[:-len(' - Topic')]
+    return {
+        'video_id': video_id or '',
+        'title': snippet.get('title') or '',
+        'artist': owner.strip(),
+        'artist_id': snippet.get('videoOwnerChannelId') or '',
+        'thumbnails': snippet.get('thumbnails') or {},
+    }
+
+
+class OAuthManager(object):
+    """Google TV device-code sign-in, token refresh, and Data API v3 calls."""
+
+    def __init__(self, store, client_id='', client_secret='', post_form=None, get_json=None):
+        self.store = store
+        self._client_id = str(client_id or '').strip()
+        self._client_secret = str(client_secret or '').strip()
+        self._post_form = post_form or _default_post_form
+        self._get_json = get_json or _default_get_json
+
+    # --- Credentials ---
+
+    def _credentials(self):
+        data = dict(self.store.load_oauth())
+        if self._client_id:
+            data['client_id'] = self._client_id
+        if self._client_secret:
+            data['client_secret'] = self._client_secret
+        return data
+
+    def _client_fields(self, data):
+        if not (data.get('client_id') and data.get('client_secret')):
+            raise OAuthError('OAuth client ID and client secret are not configured')
+        return {'client_id': data['client_id'], 'client_secret': data['client_secret']}
+
+    def _save_token(self, data, reply, now):
+        data = dict(data)
+        data['access_token'] = reply['access_token']
+        data['expires_at'] = now + int(reply.get('expires_in') or 3600)
+        data['token_type'] = reply.get('token_type') or 'Bearer'
+        # Refresh replies omit refresh_token; keep the stored one.
+        if reply.get('refresh_token'):
+            data['refresh_token'] = reply['refresh_token']
+        self.store.save_oauth(data)
+        return {
+            'access_token': data['access_token'],
+            'refresh_token': data.get('refresh_token', ''),
+            'expires_at': data['expires_at'],
+        }
+
+    def is_configured(self):
+        data = self._credentials()
+        return bool(data.get('client_id') and data.get('client_secret'))
+
+    def is_signed_in(self, now=None):
+        data = self._credentials()
+        if data.get('refresh_token'):
+            return True
+        ts = time.time() if now is None else now
+        return bool(data.get('access_token')) and float(data.get('expires_at') or 0) - REFRESH_MARGIN > ts
+
+    def sign_out(self):
+        """Forget the tokens; keep the stored OAuth client for the next sign-in."""
+        data = self.store.load_oauth()
+        kept = dict((key, value) for key, value in data.items() if key not in _TOKEN_KEYS)
+        if kept:
+            self.store.save_oauth(kept)
+        else:
+            self.store.clear_oauth()
+
+    # --- Device flow ---
+
+    def start_device_flow(self):
+        fields = self._client_fields(self._credentials())
+        reply = self._post_form(DEVICE_CODE_URL, {'client_id': fields['client_id'], 'scope': SCOPE})
+        if reply.get('error') or not reply.get('device_code') or not reply.get('user_code'):
+            raise OAuthError('Device code request failed: %s' % _describe(reply))
+        return {
+            'device_code': reply['device_code'],
+            'user_code': reply['user_code'],
+            'verification_url': (reply.get('verification_url') or reply.get('verification_uri')
+                                 or DEFAULT_VERIFICATION_URL),
+            'expires_in': int(reply.get('expires_in') or 1800),
+            'interval': int(reply.get('interval') or 5),
+        }
+
+    def poll_device_token(self, device_code, now=None):
+        """Poll once; raise OAuthError when the user denies access or the code expires."""
+        data = self._credentials()
+        fields = self._client_fields(data)
+        fields.update({'device_code': device_code, 'grant_type': DEVICE_GRANT})
+        reply = self._post_form(TOKEN_URL, fields)
+        error = reply.get('error')
+        if error == 'authorization_pending':
+            return {'status': 'pending'}
+        if error == 'slow_down':
+            return {'status': 'slow_down'}
+        if error:
+            raise OAuthError('Sign-in failed: %s' % _describe(reply))
+        if not reply.get('access_token'):
+            raise OAuthError('Token reply has no access token')
+        ts = time.time() if now is None else now
+        return {'status': 'ok', 'token': self._save_token(data, reply, ts)}
+
+    def get_access_token(self, now=None):
+        """Return a token valid for over 60 s, refreshing when needed; None when signed out."""
+        ts = time.time() if now is None else now
+        data = self._credentials()
+        token = data.get('access_token')
+        if token and float(data.get('expires_at') or 0) - REFRESH_MARGIN > ts:
+            return token
+        refresh_token = data.get('refresh_token')
+        if not refresh_token:
+            return None
+        fields = self._client_fields(data)
+        fields.update({'refresh_token': refresh_token, 'grant_type': 'refresh_token'})
+        reply = self._post_form(TOKEN_URL, fields)
+        if reply.get('error') == 'invalid_grant':
+            # The user revoked access or the grant expired: sign-in is required again.
+            self.sign_out()
+            return None
+        if reply.get('error') or not reply.get('access_token'):
+            raise OAuthError('Token refresh failed: %s' % _describe(reply))
+        return self._save_token(data, reply, ts)['access_token']
+
+    # --- Data API v3 ---
+
+    def _api(self, path, params, access_token=None, method='GET', body=None):
+        token = access_token or self.get_access_token()
+        if not token:
+            raise OAuthError('Not signed in', 401)
+        url = DATA_API_BASE + path + '?' + urllib.parse.urlencode(params, safe=',')
+        headers = {'Authorization': 'Bearer ' + token}
+        if method == 'GET':
+            return self._get_json(url, headers)
+        return self._get_json(url, headers, method=method, body=body)
+
+    def _durations(self, video_ids, token):
+        durations = {}
+        unique = list(dict.fromkeys(video_ids))
+        for start in range(0, len(unique), PAGE_SIZE):
+            chunk = unique[start:start + PAGE_SIZE]
+            data = self._api('videos', {'part': 'contentDetails', 'id': ','.join(chunk)}, token)
+            for video in data.get('items') or []:
+                if isinstance(video, dict) and video.get('id'):
+                    durations[video['id']] = (video.get('contentDetails') or {}).get('duration') or 0
+        return durations
+
+    def get_playlist_items_data_api(self, playlist_id, limit=200, access_token=None):
+        token = access_token or self.get_access_token()
+        if not token:
+            raise OAuthError('Not signed in', 401)
+        entries = []
+        page_token = ''
+        seen_tokens = set()
+        while len(entries) < limit:
+            params = {'part': 'snippet,contentDetails,status', 'playlistId': playlist_id,
+                      'maxResults': PAGE_SIZE}
+            if page_token:
+                params['pageToken'] = page_token
+            data = self._api('playlistItems', params, token)
+            for entry in data.get('items') or []:
+                raw = _playlist_entry(entry)
+                if raw and raw['video_id']:
+                    entries.append(raw)
+            page_token = data.get('nextPageToken') or ''
+            if not page_token or page_token in seen_tokens:
+                break
+            seen_tokens.add(page_token)
+        entries = entries[:limit]
+        durations = self._durations([raw['video_id'] for raw in entries], token)
+        tracks = []
+        for raw in entries:
+            raw['duration'] = durations.get(raw['video_id'], 0)
+            track = normalize_track(raw)
+            if track:
+                tracks.append(track)
+        return tracks
+
+    def get_liked_songs(self, limit=100, access_token=None):
+        return self.get_playlist_items_data_api('LM', limit=limit, access_token=access_token)
+
+    def create_playlist(self, title, description='', privacy='PRIVATE', access_token=None):
+        cleaned = str(title or '').strip()
+        if not cleaned:
+            raise ValueError('Playlist title is required')
+        status = str(privacy or 'PRIVATE').upper()
+        if status not in PRIVACY_STATUSES:
+            raise ValueError('Unknown privacy status: %s' % privacy)
+        body = {'snippet': {'title': cleaned, 'description': str(description or '')},
+                'status': {'privacyStatus': status.lower()}}
+        data = self._api('playlists', {'part': 'snippet,status'}, access_token, 'POST', body)
+        if not data.get('id'):
+            raise OAuthError('Playlist reply has no ID')
+        return data['id']
+
+    def delete_playlist(self, playlist_id, access_token=None):
+        try:
+            self._api('playlists', {'id': playlist_id}, access_token, 'DELETE')
+        except OAuthError:
+            return False
+        return True
+
+    def add_playlist_item(self, playlist_id, video_id, access_token=None):
+        body = {'snippet': {'playlistId': playlist_id,
+                            'resourceId': {'kind': 'youtube#video', 'videoId': video_id}}}
+        data = self._api('playlistItems', {'part': 'snippet'}, access_token, 'POST', body)
+        if not data.get('id'):
+            raise OAuthError('Playlist item reply has no ID')
+        return data['id']

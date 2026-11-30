@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.0" provider-name="primez-x">
+    <requires>
+        <import addon="xbmc.python" version="3.0.0"/>
+        <import addon="inputstream.adaptive" version="19.0.0"/>
+    </requires>
+    <extension point="xbmc.python.pluginsource" library="plugin.py">
+        <provides>audio</provides>
+    </extension>
+    <extension point="xbmc.service" library="service.py"/>
+    <extension point="xbmc.addon.metadata">
+        <summary lang="en_GB">YouTube Music for Kodi with Audio/Video switching, Web-Cast, and Mobile Pairing</summary>
+        <description lang="en_GB">Self-contained YouTube Music add-on for Kodi. Browse and play signed out immediately or connect your account via Google TV OAuth (QR code / device code) for Liked Songs, Cloud Playlists, Library Albums, and Subscriptions. Features local listen history, dynamic Home and Quick Picks, synced lyrics, Audio-only (PAPlayer) and Music Video (4K60 DASH + SponsorBlock) playback modes, a built-in mobile Web-Cast remote with automatic LAN multi-room discovery, and a native DIAL + YouTube Lounge TV-code cast receiver.</description>
+        <platform>all</platform>
+        <license>GPL-2.0-only</license>
+        <source>https://github.com/primez-x/plugin.audio.ytm4k</source>
+        <assets>
+            <icon>resources/media/icon.png</icon>
+        </assets>
+        <news>v0.1.0
+- First release: self-contained YouTube Music for Kodi (signed-out mode and Google TV OAuth mode).
+- Dynamic Home, Quick Picks, Listen Again, Charts, Moods &amp; Genres, Search, Artist "All tracks", Local Favorites/Playlists/History, and synced lyrics via LRCLIB.
+- Playback mode setting (Audio only, Music video when available, Always video) with on-the-fly Song/Video switching, DASH 4K60/HDR10 video playback, SponsorBlock off-topic skipping, and local audio proxy with next-track prebuffering.
+- Built-in mobile Web-Cast remote, LAN multi-room switcher, QR setup page, and native DIAL + YouTube Lounge TV-code casting receiver.
+        </news>
+    </extension>
+</addon>

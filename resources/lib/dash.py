@@ -1,0 +1,286 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K - DASH manifests from YouTube adaptive formats.
+
+    YouTube gives the player clients separate audio and video files with
+    byte ranges for the index of each file. One static MPD lists them so
+    inputstream.adaptive can play music videos up to 4K60 and HDR.
+
+    inputstream.adaptive seeks a WebM stream only to the start of a chunk
+    but an MP4 stream to the exact sample, and the first video stream sets
+    the time that later streams seek to. So video comes first and audio is
+    MP4 only; otherwise audio starts seconds before video after a seek.
+
+    The Amlogic S922X decoder has no AV1 (av1_unsupport), so AV1 is never
+    listed. inputstream.adaptive reads a manifest only over HTTP, so
+    ManifestStore writes the files that webcast.py serves at /dash/<name>.
+
+    Pure standard-library Python; zero Kodi imports.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+import os
+import re
+import tempfile
+import time
+from xml.sax.saxutils import escape, quoteattr
+
+HDR_TRANSFERS = ('COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084',
+                 'COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67')
+
+# The largest picture and frame rate the S922X decodes in VP9 and H.264.
+MAX_HEIGHT = 2160
+MAX_FPS = 60
+
+
+# 18 digits fit a 64 bit byte offset or duration
+def _int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 10 ** 18
+
+
+def _digits(value):
+    return _int(value) or (isinstance(value, str) and value.isascii() and value.isdigit()
+                           and len(value) <= 18)
+
+
+def _byte_range(value):
+    return (isinstance(value, dict) and _digits(value.get('start')) and _digits(value.get('end'))
+            and int(value['start']) <= int(value['end']))
+
+
+# The characters that XML 1.0 allows
+_XML_TEXT = re.compile('[\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]*\\Z')
+
+
+def _text(value):
+    return isinstance(value, str) and _XML_TEXT.match(value) is not None
+
+
+def _usable(fmt):
+    """Check every field the manifest reads: YouTube data is untrusted."""
+    if not isinstance(fmt, dict) or fmt.get('isDrc'):
+        return False
+    if not (_int(fmt.get('itag')) and _text(fmt.get('url')) and fmt['url']
+            and _text(fmt.get('mimeType')) and fmt['mimeType']):
+        return False
+    if not all(_byte_range(fmt.get(key)) for key in ('initRange', 'indexRange')):
+        return False
+    if not all(fmt.get(key) is None or _int(fmt[key])
+               for key in ('height', 'width', 'fps', 'bitrate', 'audioChannels')):
+        return False
+    if not all(fmt.get(key) in (None, '') or _digits(fmt[key])
+               for key in ('approxDurationMs', 'audioSampleRate')):
+        return False
+    track = fmt.get('audioTrack')
+    if track is not None and not (isinstance(track, dict) and all(
+            track.get(key) is None or _text(track[key]) for key in ('id', 'displayName'))):
+        return False
+    return fmt.get('colorInfo') is None or isinstance(fmt['colorInfo'], dict)
+
+
+def _mime(fmt):
+    mime, _, rest = fmt['mimeType'].partition(';')
+    return mime.strip(), rest.partition('codecs=')[2].strip().strip('"')
+
+
+def _range(value):
+    return '%s-%s' % (value['start'], value['end'])
+
+
+def _hdr(fmt):
+    return (fmt.get('colorInfo') or {}).get('transferCharacteristics') in HDR_TRANSFERS
+
+
+def _video_set(formats, hdr):
+    """VP9 when present (HDR only with an HDR display), else H.264; one frame rate."""
+    videos = [fmt for fmt in formats if _mime(fmt)[0].startswith('video/') and fmt.get('height')
+              and fmt['height'] <= MAX_HEIGHT and (fmt.get('fps') or 0) <= MAX_FPS]
+    vp9 = [fmt for fmt in videos if _mime(fmt)[1].startswith(('vp9', 'vp09'))]
+    hdr_vp9 = [fmt for fmt in vp9 if _hdr(fmt)]
+    if hdr and hdr_vp9:
+        chosen = hdr_vp9
+    else:
+        chosen = [fmt for fmt in vp9 if not _hdr(fmt)] or [
+            fmt for fmt in videos if _mime(fmt)[1].startswith('avc1')]
+    if not chosen:
+        return []
+    fps = max(fmt.get('fps') or 0 for fmt in chosen)
+    chosen = [fmt for fmt in chosen if (fmt.get('fps') or 0) == fps]
+    return sorted(chosen, key=lambda fmt: (fmt['height'], fmt.get('bitrate') or 0), reverse=True)
+
+
+def _audio_sets(formats):
+    """The best MP4 AAC audio per track; the default track first."""
+    best = {}
+    for fmt in formats:
+        mime, codecs = _mime(fmt)
+        if mime != 'audio/mp4' or not codecs.startswith('mp4a.'):
+            continue
+        track = fmt.get('audioTrack') or {}
+        key = track.get('id') or ''
+        if key not in best or (fmt.get('bitrate') or 0) > (best[key].get('bitrate') or 0):
+            best[key] = fmt
+    return sorted(best.values(), key=lambda fmt: (
+        not (fmt.get('audioTrack') or {}).get('audioIsDefault', True),
+        (fmt.get('audioTrack') or {}).get('id') or ''))
+
+
+def _representation(fmt):
+    mime, codecs = _mime(fmt)
+    attributes = {'id': fmt['itag'], 'codecs': codecs, 'bandwidth': fmt.get('bitrate') or 0}
+    if mime.startswith('video/'):
+        attributes.update(width=fmt.get('width') or 0, height=fmt['height'], frameRate=fmt.get('fps') or 0)
+    else:
+        attributes['audioSamplingRate'] = fmt.get('audioSampleRate') or 44100
+    lines = ['   <Representation %s>' % ' '.join(
+        '%s=%s' % (name, quoteattr(str(value))) for name, value in attributes.items())]
+    if mime.startswith('audio/'):
+        lines.append('    <AudioChannelConfiguration schemeIdUri='
+                     '"urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="%d"/>'
+                     % (fmt.get('audioChannels') or 2))
+    lines += ['    <BaseURL>%s</BaseURL>' % escape(fmt['url']),
+              '    <SegmentBase indexRange="%s">' % _range(fmt['indexRange']),
+              '     <Initialization range="%s"/>' % _range(fmt['initRange']),
+              '    </SegmentBase>',
+              '   </Representation>']
+    return lines
+
+
+def manifest(formats, hdr=False):
+    """Return a static MPD for the adaptive formats, or None without video and MP4 audio."""
+    formats = sorted((fmt for fmt in formats or [] if _usable(fmt)),
+                     key=lambda fmt: (fmt['itag'], fmt['url']))
+    videos, audios = _video_set(formats, hdr), _audio_sets(formats)
+    if not videos or not audios:
+        return None
+    duration = divmod(max(int(fmt.get('approxDurationMs') or 0) for fmt in videos + audios), 1000)
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" minBufferTime="PT1.5S"'
+             ' mediaPresentationDuration="PT%d.%03dS" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">'
+             % duration,
+             ' <Period>',
+             '  <AdaptationSet contentType="video" mimeType=%s subsegmentAlignment="true">'
+             % quoteattr(_mime(videos[0])[0])]
+    for fmt in videos:
+        lines += _representation(fmt)
+    lines.append('  </AdaptationSet>')
+    for index, fmt in enumerate(audios):
+        track = fmt.get('audioTrack') or {}
+        attributes = ' contentType="audio" mimeType="audio/mp4"'
+        if track.get('id'):
+            # name and original are inputstream.adaptive attributes.
+            attributes += ' lang=%s name=%s' % (
+                quoteattr(track['id'].partition('.')[0]), quoteattr(track.get('displayName') or ''))
+            if track.get('audioIsDefault'):
+                attributes += ' original="true"'
+        lines.append('  <AdaptationSet%s>' % attributes)
+        if index == 0 and len(audios) > 1:
+            lines.append('   <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>')
+        lines += _representation(fmt)
+        lines.append('  </AdaptationSet>')
+    lines += [' </Period>', '</MPD>', '']
+    return '\n'.join(lines)
+
+
+MANIFEST_NAME = re.compile(r'dash-[A-Za-z0-9_-]{11}\.mpd')
+
+
+def manifest_name(video_id):
+    """The file name of the manifest, or None for anything but an 11 character video ID."""
+    if not isinstance(video_id, str):
+        return None
+    name = 'dash-%s.mpd' % video_id
+    return name if MANIFEST_NAME.fullmatch(name) else None
+
+
+class ManifestStore(object):
+    """The dash-<video id>.mpd files of one directory.
+
+    Writes replace a file atomically, so a reader never sees half a
+    manifest. Every write prunes old manifests: the signed URLs inside
+    expire after some hours, and the directory must not grow.
+    """
+
+    MAX_FILES = 16
+    MAX_AGE = 6 * 3600
+    _TEMP_PREFIX = '.dash-'
+    _TEMP_SUFFIX = '.tmp'
+
+    def __init__(self, directory, max_files=MAX_FILES, max_age=MAX_AGE, clock=time.time):
+        self.directory = str(directory)
+        self.max_files = max_files
+        self.max_age = max_age
+        self._clock = clock
+
+    def path(self, name):
+        """The file path for a manifest name, or None for any other name."""
+        if not isinstance(name, str) or not MANIFEST_NAME.fullmatch(name):
+            return None
+        return os.path.join(self.directory, name)
+
+    def write(self, video_id, text):
+        """Store the manifest of video_id; return the file name, or None for a bad video ID."""
+        name = manifest_name(video_id)
+        if name is None or not isinstance(text, str):
+            return None
+        os.makedirs(self.directory, exist_ok=True)
+        handle, temp = tempfile.mkstemp(prefix=self._TEMP_PREFIX, suffix=self._TEMP_SUFFIX,
+                                        dir=self.directory)
+        try:
+            with os.fdopen(handle, 'wb') as stream:
+                stream.write(text.encode('utf-8'))
+            os.replace(temp, os.path.join(self.directory, name))
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+        self.prune(keep=name)
+        return name
+
+    def read(self, name):
+        """The manifest bytes for a name, or None for a bad or missing name."""
+        path = self.path(name)
+        if path is None:
+            return None
+        try:
+            with open(path, 'rb') as stream:
+                return stream.read()
+        except OSError:
+            return None
+
+    def prune(self, keep=None):
+        """Delete expired manifests, stale temp files, and all but the newest max_files manifests."""
+        try:
+            names = os.listdir(self.directory)
+        except OSError:
+            return
+        now = self._clock()
+        manifests = []
+        for name in names:
+            is_manifest = MANIFEST_NAME.fullmatch(name) is not None
+            is_temp = name.startswith(self._TEMP_PREFIX) and name.endswith(self._TEMP_SUFFIX)
+            if not (is_manifest or is_temp):
+                continue
+            path = os.path.join(self.directory, name)
+            try:
+                modified = os.stat(path).st_mtime
+            except OSError:
+                continue
+            if name != keep and now - modified > self.max_age:
+                self._remove(path)
+            elif is_manifest and name != keep:
+                manifests.append((modified, name))
+        manifests.sort(reverse=True)
+        limit = max(0, self.max_files - (1 if keep else 0))
+        for _, name in manifests[limit:]:
+            self._remove(os.path.join(self.directory, name))
+
+    @staticmethod
+    def _remove(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass

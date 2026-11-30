@@ -1,0 +1,523 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K (YouTube Music for Kodi) - Background service.
+
+    Runs the unified local HTTP server (Web-Cast PWA, /setup, Audio Proxy,
+    DASH manifests, DIAL XML), UDP LAN multi-room discovery, YouTube Lounge
+    receiver, SSDP DIAL advertiser, SponsorBlock music-video skipper,
+    next-track prebuffering, Autoplay radio mix, and skin OSD Home properties.
+
+    Network calls triggered by the 1-second monitor loop (SponsorBlock,
+    Autoplay Radio, Lounge state push) run on daemon worker threads so Kodi
+    abort handling is never blocked.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+import os
+import sys
+import threading
+import time
+
+import xbmc
+import xbmcaddon
+import xbmcgui
+import xbmcvfs
+
+_ADDON_PATH = xbmcaddon.Addon().getAddonInfo('path')
+_LIB_DIR = os.path.join(_ADDON_PATH, 'resources', 'lib')
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+import audio_proxy  # noqa: E402
+import controller as ctrl_mod  # noqa: E402
+import dash  # noqa: E402
+import dial  # noqa: E402
+import discovery  # noqa: E402
+import innertube  # noqa: E402
+import kodi_bridge  # noqa: E402
+import lounge  # noqa: E402
+from models import valid_video_id  # noqa: E402
+import oauth as oauth_mod  # noqa: E402
+import qr  # noqa: E402
+import sponsorblock  # noqa: E402
+import store as store_mod  # noqa: E402
+import webcast  # noqa: E402
+
+
+ADDON_ID = 'plugin.audio.ytm4k'
+SAVE_INTERVAL = 30.0
+PREBUFFER_LEAD_SEC = 25.0
+AUTOPLAY_LEAD_SEC = 15.0
+
+
+class YTMService(object):
+    """Testable background service lifecycle manager."""
+
+    def __init__(
+        self,
+        addon=None,
+        xbmc_mod=xbmc,
+        xbmcgui_mod=xbmcgui,
+        xbmcvfs_mod=xbmcvfs,
+        store=None,
+        oauth=None,
+        client=None,
+        home_win=None,
+        sync_workers=False,
+    ):
+        self.addon = addon or xbmcaddon.Addon()
+        self.xbmc = xbmc_mod
+        self.xbmcgui = xbmcgui_mod
+        self.xbmcvfs = xbmcvfs_mod
+        self.addon_path = self.addon.getAddonInfo('path')
+        self.profile_dir = self.xbmcvfs.translatePath(self.addon.getAddonInfo('profile'))
+        self.home = home_win if home_win is not None else self.xbmcgui.Window(10000)
+        self._sync_workers = bool(sync_workers)
+
+        self.store = store or store_mod.Store(self.profile_dir)
+        self._migrate_gui_secret()
+        self.oauth = oauth or oauth_mod.OAuthManager(
+            self.store,
+            client_id=self._setting('oauth_client_id', ''),
+            client_secret='',
+        )
+        self.client = client or innertube.YTMClient(
+            language=self._setting('language', 'en'),
+            region=self._setting('region', 'US'),
+            oauth=self.oauth,
+        )
+        self.ctrl = ctrl_mod.YTMController(
+            store=self.store,
+            oauth=self.oauth,
+            client=self.client,
+            xbmc_mod=self.xbmc,
+            xbmcgui_mod=self.xbmcgui,
+            get_setting=self._setting,
+            set_setting=self._set_setting,
+            home_win=self.home,
+            log=self._log,
+        )
+        self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
+        self.proxy = None
+        self.http_server = None
+        self.peer_discovery = None
+        self.lounge_receiver = None
+        self.ssdp_responder = None
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._restart_needed = threading.Event()
+        self._net_snapshot = None
+
+        # Per-track runtime state
+        self._loaded_stream = ''
+        self._skips = None
+        self._skips_for_stream = ''
+        self._prev_sample = None
+        self._saved_at = 0.0
+        self._prebuffered_for = ''
+        self._autoplayed_for = ''
+        self._last_lounge_sig = None
+
+    def _migrate_gui_secret(self):
+        cid = self._setting('oauth_client_id', '')
+        sec = self._setting('oauth_client_secret', '')
+        if cid and sec:
+            creds = self.store.load_oauth()
+            creds['client_id'] = cid
+            creds['client_secret'] = sec
+            self.store.save_oauth(creds)
+            self._set_setting('oauth_client_secret', '')
+
+    def _log(self, msg, level=None):
+        lvl = self.xbmc.LOGINFO if level is None else level
+        self.xbmc.log('[%s] %s' % (ADDON_ID, msg), lvl)
+
+    def _setting(self, key, default=''):
+        val = self.addon.getSetting(key)
+        return val if val not in (None, '') else default
+
+    def _setting_bool(self, key, default=True):
+        try:
+            return self.addon.getSettingBool(key)
+        except Exception:
+            raw = str(self._setting(key, str(default))).lower()
+            return raw in ('true', '1', 'yes')
+
+    def _set_setting(self, key, value):
+        self.addon.setSetting(key, str(value))
+
+    def _network_snapshot(self):
+        return (
+            self._setting_bool('webcast_enabled', True),
+            self._setting('webcast_port', '8765'),
+            self._setting_bool('webcast_lan_access', True),
+            self._setting_bool('lan_discovery', True),
+            self._setting_bool('lounge_enabled', True),
+            self._setting_bool('dial_enabled', True),
+        )
+
+    def _resolve_audio(self, video_id):
+        codec = self._setting('audio_codec', 'opus')
+        return self.client.resolve_audio_stream(video_id, preferred_codec=codec)
+
+    def _sb_settings(self):
+        return {
+            'sponsorblock': self._setting_bool('sponsorblock', True),
+            'sponsorblock_music_offtopic': self._setting_bool('sponsorblock_music_offtopic', True),
+            'sponsorblock_intro_outro': self._setting_bool('sponsorblock_intro_outro', True),
+            'sponsorblock_sponsor': self._setting_bool('sponsorblock_sponsor', True),
+        }
+
+    def _spawn(self, target, name):
+        if self._sync_workers:
+            target()
+            return
+        t = threading.Thread(target=target, name=name, daemon=True)
+        t.start()
+
+    def handle_notification(self, sender, method, data):
+        if sender != ADDON_ID:
+            return
+        name = str(method or '').split('.')[-1]
+        if name == 'ToggleLike':
+            try:
+                self.ctrl.toggle_like({})
+                if self.http_server:
+                    self.http_server.notify_status_change()
+            except Exception as exc:
+                self._log('ToggleLike failed: %s' % exc, self.xbmc.LOGWARNING)
+        elif name == 'ToggleMode':
+            try:
+                self.ctrl.toggle_playback_mode(reopen=True)
+                if self.http_server:
+                    self.http_server.notify_status_change()
+            except Exception as exc:
+                self._log('ToggleMode failed: %s' % exc, self.xbmc.LOGWARNING)
+
+    def start_subsystems(self):
+        self.store.cache_prune()
+        self.manifests.prune()
+        self._net_snapshot = self._network_snapshot()
+
+        if self.proxy is None:
+            self.proxy = audio_proxy.AudioProxyManager(
+                resolver=self._resolve_audio,
+                prebuffer_bytes=512 * 1024,
+                max_cache_tracks=3,
+                url_ttl=1800,
+            )
+
+        device_uuid = self.store.get_or_create_device_uuid()
+        room_name = self.ctrl.room_name()
+        lan_requested = self._setting_bool('webcast_lan_access', True) and self._setting_bool('webcast_enabled', True)
+        bind_addr = '0.0.0.0' if lan_requested else '127.0.0.1'
+        raw_port = self._setting('webcast_port', '8765')
+        port = int(raw_port) if str(raw_port).isdigit() else 8765
+
+        if self._setting_bool('lounge_enabled', True):
+            self.lounge_receiver = lounge.LoungeReceiver(
+                self.store,
+                screen_name=room_name,
+                on_command=self.ctrl.handle_lounge_command,
+                get_state=self.ctrl.get_status,
+                log=self._log,
+            )
+
+        web_dir = os.path.join(self.addon_path, 'resources', 'web')
+        lan_active = lan_requested
+        try:
+            self.http_server = webcast.WebCastServer(
+                controller=self.ctrl,
+                web_dir=web_dir,
+                manifest_store=self.manifests,
+                audio_proxy=self.proxy,
+                lounge=self.lounge_receiver,
+                discovery=None,
+                qr_module=qr,
+                bind_address=bind_addr,
+                port=port,
+                device_uuid=device_uuid,
+                room_name=room_name,
+                log=self._log,
+            )
+            self.home.setProperty('YTM4K.HttpPort', str(self.http_server.port))
+            self._log('HTTP server listening on %s:%d' % (bind_addr, self.http_server.port))
+        except OSError as exc:
+            # Fallback to ephemeral loopback port so DASH + AudioProxy still work.
+            # Do NOT advertise LAN discovery or DIAL when bound to loopback only.
+            lan_active = False
+            self._log('Port %d unavailable (%s); falling back to ephemeral loopback' % (port, exc), self.xbmc.LOGWARNING)
+            self.http_server = webcast.WebCastServer(
+                controller=self.ctrl,
+                web_dir=web_dir,
+                manifest_store=self.manifests,
+                audio_proxy=self.proxy,
+                lounge=self.lounge_receiver,
+                discovery=None,
+                qr_module=qr,
+                bind_address='127.0.0.1',
+                port=0,
+                device_uuid=device_uuid,
+                room_name=room_name,
+                log=self._log,
+            )
+            self.home.setProperty('YTM4K.HttpPort', str(self.http_server.port))
+
+        if lan_active and self._setting_bool('lan_discovery', True):
+            self.peer_discovery = discovery.PeerDiscovery(
+                device_uuid=device_uuid,
+                room_name=room_name,
+                http_port=self.http_server.port,
+                get_brief=self.ctrl.get_brief_state,
+                log=self._log,
+            )
+            self.http_server.discovery = self.peer_discovery
+            try:
+                self.peer_discovery.start()
+            except OSError as exc:
+                self._log('LAN peer discovery disabled: %s' % exc, self.xbmc.LOGWARNING)
+
+        if self.lounge_receiver is not None:
+            self.lounge_receiver.start()
+
+        if lan_active and self._setting_bool('dial_enabled', True):
+            loc_url = 'http://%s:%d/dial/dd.xml' % (discovery.get_local_ip(), self.http_server.port)
+            self.ssdp_responder = dial.SSDPResponder(loc_url, device_uuid, log=self._log)
+            try:
+                self.ssdp_responder.start()
+            except OSError as exc:
+                self._log('DIAL SSDP responder disabled: %s' % exc, self.xbmc.LOGWARNING)
+
+    def _end_video_playback(self, player):
+        pos = self.xbmc.getInfoLabel('VideoPlayer.PlaylistPosition')
+        length = self.xbmc.getInfoLabel('VideoPlayer.PlaylistLength')
+        if str(pos).isdigit() and str(length).isdigit() and int(pos) < int(length):
+            player.playnext()
+        else:
+            player.stop()
+
+    def _load_sponsorblock_async(self, stream_url, video_id, categories):
+        def worker():
+            try:
+                segs = sponsorblock.fetch_segments(video_id, categories=categories)
+            except Exception as exc:
+                self._log('SponsorBlock lookup failed: %s' % exc, self.xbmc.LOGWARNING)
+                return
+            with self._lock:
+                if self._loaded_stream == stream_url and not self._stop_event.is_set():
+                    self._skips = sponsorblock.SegmentSkips(segs)
+                    self._skips_for_stream = stream_url
+        self._spawn(worker, 'ytm4k-sb')
+
+    def _append_autoplay_async(self, current_id, mode):
+        def worker():
+            try:
+                queue = kodi_bridge.get_queue_items(self.xbmc, playback_mode=mode, start=0, limit=200)
+                existing_ids = set(item.get('video_id') for item in queue if item.get('video_id'))
+                existing_ids.add(current_id)
+                radio = [t for t in self.client.get_radio(current_id, limit=15) if t.get('video_id') not in existing_ids]
+                if radio and not self._stop_event.is_set():
+                    kodi_bridge.queue_tracks(
+                        self.xbmc, self.xbmcgui, radio[:10], play_next=False, playback_mode=mode
+                    )
+            except Exception as exc:
+                self._log('Autoplay radio failed: %s' % exc, self.xbmc.LOGWARNING)
+        self._spawn(worker, 'ytm4k-autoplay')
+
+    def _push_lounge_state_async(self, state):
+        recv = self.lounge_receiver
+        if recv is None or not recv.connected:
+            return
+        self._spawn(lambda: recv.report_now_playing(state), 'ytm4k-lounge-push')
+
+    def tick(self, player, now=None):
+        """One 1-second service iteration (non-blocking)."""
+        ts = time.time() if now is None else now
+
+        if self._restart_needed.is_set():
+            self._restart_needed.clear()
+            self.stop_subsystems()
+            self.start_subsystems()
+
+        try:
+            playing_file = player.getPlayingFile() if player.isPlaying() else ''
+        except RuntimeError:
+            playing_file = ''
+
+        expected_stream = self.home.getProperty('YTM4K.StreamUrl') or ''
+        is_ytm = bool(playing_file and expected_stream and playing_file == expected_stream)
+
+        if playing_file != self._loaded_stream:
+            with self._lock:
+                self._loaded_stream = playing_file
+                self._skips = None
+                self._skips_for_stream = ''
+            self._prev_sample = None
+            self._prebuffered_for = ''
+            self._autoplayed_for = ''
+            if is_ytm:
+                self._saved_at = ts
+                is_video = self.home.getProperty('YTM4K.IsVideo') == 'true'
+                vid = self.home.getProperty('YTM4K.VideoId') or ''
+                if is_video and valid_video_id(vid):
+                    cats = sponsorblock.categories_for(self._sb_settings())
+                    if cats:
+                        self._load_sponsorblock_async(playing_file, vid, cats)
+                if self.http_server:
+                    self.http_server.notify_status_change()
+
+        if not is_ytm:
+            return
+
+        try:
+            pos = float(player.getTime())
+            total = float(player.getTotalTime())
+        except RuntimeError:
+            return
+
+        # Run OSD Next-Track, Prebuffer, Autoplay, and Lounge sync ABOVE the steady() gate
+        # so pauses and seeks still update controllers and large playlists never truncate.
+        current_id = self.home.getProperty('YTM4K.CurrentTrackId') or ''
+        mode = self.ctrl.playback_mode()
+        state = kodi_bridge.get_playback_state(self.xbmc, self.home)
+        q_idx = state.get('queue_index', 0)
+        next_item = kodi_bridge.get_next_queue_item(self.xbmc, q_idx, playback_mode=mode)
+
+        if next_item:
+            self.home.setProperty('YTM4K.NextTrackAvailable', 'true')
+            self.home.setProperty('YTM4K.NextTrackTitle', str(next_item.get('title') or ''))
+            self.home.setProperty('YTM4K.NextTrackArtist', str(next_item.get('artist') or ''))
+            self.home.setProperty('YTM4K.NextTrackAlbum', str(next_item.get('album') or ''))
+            self.home.setProperty('YTM4K.NextTrackThumb', str(next_item.get('thumbnail') or ''))
+            self.home.setProperty('YTM4K.NextTrackFanart', str(next_item.get('thumbnail') or ''))
+        else:
+            self.home.clearProperty('YTM4K.NextTrackAvailable')
+
+        remaining = (total - pos) if total > 0 else 999.0
+        if (
+            next_item
+            and self.proxy is not None
+            and valid_video_id(next_item.get('video_id') or '')
+            and remaining <= PREBUFFER_LEAD_SEC
+            and self._setting_bool('prebuffer_next', True)
+            and self._prebuffered_for != next_item['video_id']
+        ):
+            self._prebuffered_for = next_item['video_id']
+            self.proxy.prebuffer(next_item['video_id'])
+
+        if (
+            not next_item
+            and valid_video_id(current_id)
+            and remaining <= AUTOPLAY_LEAD_SEC
+            and self._setting_bool('autoplay_radio', True)
+            and self._autoplayed_for != current_id
+        ):
+            self._autoplayed_for = current_id
+            self._append_autoplay_async(current_id, mode)
+
+        if self.lounge_receiver is not None and self.lounge_receiver.connected:
+            sig = (current_id, state.get('paused'), int(pos // 5))
+            if sig != self._last_lounge_sig:
+                self._last_lounge_sig = sig
+                self._push_lounge_state_async(state)
+
+        # Gate SponsorBlock skipping and resume-position saves on steady forward progress.
+        prev, self._prev_sample = self._prev_sample, pos
+        if not sponsorblock.steady(prev, pos):
+            return
+
+        with self._lock:
+            skips = self._skips if self._skips_for_stream == playing_file else None
+        if skips is not None:
+            seg = skips.check(pos)
+            if seg is not None:
+                if sponsorblock.ends_video(seg, total):
+                    self._end_video_playback(player)
+                else:
+                    player.seekTime(seg['end'])
+                if self._setting_bool('sponsorblock_notify', True):
+                    self.xbmcgui.Dialog().notification(
+                        self.addon.getAddonInfo('name'),
+                        self.addon.getLocalizedString(32130) or 'Skipped non-music section',
+                        self.addon.getAddonInfo('icon'),
+                        2500,
+                    )
+
+        if valid_video_id(current_id) and (ts - self._saved_at) >= SAVE_INTERVAL:
+            self.store.record_play(
+                {
+                    'video_id': current_id,
+                    'title': self.home.getProperty('YTM4K.CurrentTrackTitle') or current_id,
+                    'artist': self.home.getProperty('YTM4K.CurrentTrackArtist') or '',
+                    'album': self.home.getProperty('YTM4K.CurrentTrackAlbum') or '',
+                    'thumbnail': self.home.getProperty('YTM4K.CurrentTrackThumb') or '',
+                    'duration': int(total or 0),
+                },
+                position=pos,
+                duration=total,
+                increment=False,
+                now=ts,
+            )
+            self._saved_at = ts
+
+    def stop_subsystems(self):
+        self.home.clearProperty('YTM4K.HttpPort')
+        if self.ssdp_responder is not None:
+            self.ssdp_responder.stop()
+            self.ssdp_responder = None
+        if self.lounge_receiver is not None:
+            self.lounge_receiver.stop()
+            self.lounge_receiver = None
+        if self.peer_discovery is not None:
+            self.peer_discovery.stop()
+            self.peer_discovery = None
+        if self.http_server is not None:
+            self.http_server.close()
+            self.http_server = None
+        if self.proxy is not None:
+            self.proxy.close()
+            self.proxy = None
+
+    def run(self):
+        service_self = self
+
+        class Monitor(self.xbmc.Monitor):
+            def onNotification(self, sender, method, data):
+                service_self.handle_notification(sender, method, data)
+
+            def onSettingsChanged(self):
+                service_self._migrate_gui_secret()
+                service_self.oauth._client_id = service_self._setting('oauth_client_id', '')
+                room = service_self.ctrl.room_name()
+                if service_self.http_server is not None:
+                    service_self.http_server.room_name = room
+                if service_self.peer_discovery is not None:
+                    service_self.peer_discovery.room_name = room
+                if service_self.lounge_receiver is not None:
+                    service_self.lounge_receiver.screen_name = room
+                if service_self._network_snapshot() != service_self._net_snapshot:
+                    service_self._restart_needed.set()
+
+        monitor = Monitor()
+        player = self.xbmc.Player()
+        try:
+            self.start_subsystems()
+            self._log('YTM4K background service started')
+            while not monitor.abortRequested():
+                self.tick(player)
+                if monitor.waitForAbort(1):
+                    break
+        finally:
+            self._stop_event.set()
+            self.stop_subsystems()
+            self._log('YTM4K background service stopped')
+
+
+def main():
+    YTMService().run()
+
+
+if __name__ == '__main__':
+    main()

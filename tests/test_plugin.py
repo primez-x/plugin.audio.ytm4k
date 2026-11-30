@@ -1,0 +1,327 @@
+# -*- coding: utf-8 -*-
+import importlib
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+
+
+def _install_kodi_stubs(profile_dir, settings=None):
+    settings = dict(settings or {})
+
+    class FakeAddon(object):
+        def getAddonInfo(self, key):
+            return {
+                'id': 'plugin.audio.ytm4k',
+                'name': 'YTM4K (YouTube Music)',
+                'path': ROOT,
+                'profile': profile_dir,
+                'icon': os.path.join(ROOT, 'resources', 'media', 'icon.png'),
+            }.get(key, '')
+
+        def getSetting(self, key):
+            return str(settings.get(key, ''))
+
+        def getSettingBool(self, key):
+            val = settings.get(key, True)
+            if isinstance(val, bool):
+                return val
+            return str(val).lower() in ('true', '1', 'yes')
+
+        def setSetting(self, key, val):
+            settings[key] = str(val)
+
+        def getLocalizedString(self, sid):
+            return 'STR_%d' % int(sid)
+
+    class FakeTag(object):
+        def __init__(self):
+            self.fields = {}
+
+        def setTitle(self, v):
+            self.fields['title'] = v
+
+        def setArtist(self, v):
+            self.fields['artist'] = v
+
+        def setAlbum(self, v):
+            self.fields['album'] = v
+
+        def setDuration(self, v):
+            self.fields['duration'] = v
+
+        def setYear(self, v):
+            self.fields['year'] = v
+
+        def setTrack(self, v):
+            self.fields['track'] = v
+
+    class FakeListItem(object):
+        def __init__(self, label='', label2='', path=''):
+            self.label = label
+            self.label2 = label2
+            self.path = path
+            self.art = {}
+            self.props = {}
+            self.cm = []
+            self.mime = ''
+            self.tag = FakeTag()
+
+        def setArt(self, art):
+            self.art.update(art)
+
+        def setProperty(self, k, v):
+            self.props[k] = v
+
+        def setMimeType(self, m):
+            self.mime = m
+
+        def setContentLookup(self, _v):
+            pass
+
+        def addContextMenuItems(self, items):
+            self.cm.extend(items)
+
+        def getMusicInfoTag(self):
+            return self.tag
+
+    class FakeWindow(object):
+        def __init__(self, _wid=10000):
+            self.props = {}
+
+        def setProperty(self, k, v):
+            self.props[k] = str(v)
+
+        def getProperty(self, k):
+            return self.props.get(k, '')
+
+        def clearProperty(self, k):
+            self.props.pop(k, None)
+
+    class FakeDialog(object):
+        notifications = []
+        texts = []
+
+        def notification(self, *args):
+            self.notifications.append(args)
+
+        def ok(self, *args):
+            pass
+
+        def textviewer(self, title, body):
+            self.texts.append((title, body))
+
+    class FakePlayList(object):
+        def __init__(self, pid):
+            self.pid = pid
+            self.items = []
+
+        def clear(self):
+            self.items.clear()
+
+        def add(self, url, li, index=-1):
+            if index >= 0:
+                self.items.insert(index, (url, li))
+            else:
+                self.items.append((url, li))
+
+    class FakePlayer(object):
+        played = []
+
+        def play(self, item, startpos=0):
+            self.played.append((item, startpos))
+
+    xbmc = types.ModuleType('xbmc')
+    xbmc.LOGINFO = 1
+    xbmc.LOGWARNING = 2
+    xbmc.LOGERROR = 3
+    xbmc.log = lambda msg, level=1: None
+    xbmc.sleep = lambda ms: None
+    xbmc.executebuiltin = lambda cmd: None
+    xbmc.getInfoLabel = lambda lbl: '21.3' if lbl == 'System.BuildVersion' else ''
+    xbmc.executeJSONRPC = lambda raw: json.dumps({'result': []})
+    xbmc.PlayList = FakePlayList
+    xbmc.Player = FakePlayer
+    xbmc.Monitor = object
+
+    xbmcaddon = types.ModuleType('xbmcaddon')
+    xbmcaddon.Addon = FakeAddon
+
+    xbmcgui = types.ModuleType('xbmcgui')
+    xbmcgui.ListItem = FakeListItem
+    xbmcgui.Window = FakeWindow
+    xbmcgui.WindowDialog = object
+    xbmcgui.Dialog = FakeDialog
+
+    xbmcplugin = types.ModuleType('xbmcplugin')
+    xbmcplugin.entries = []
+    xbmcplugin.resolved = []
+    xbmcplugin.setContent = lambda h, c: None
+    xbmcplugin.addDirectoryItem = lambda h, u, li, isFolder=False, totalItems=0: xbmcplugin.entries.append((u, li, isFolder))
+    xbmcplugin.endOfDirectory = lambda h, succeeded=True: None
+    xbmcplugin.setResolvedUrl = lambda h, ok, li: xbmcplugin.resolved.append((ok, li))
+
+    xbmcvfs = types.ModuleType('xbmcvfs')
+    xbmcvfs.translatePath = lambda p: p
+
+    for name, mod in (
+        ('xbmc', xbmc),
+        ('xbmcaddon', xbmcaddon),
+        ('xbmcgui', xbmcgui),
+        ('xbmcplugin', xbmcplugin),
+        ('xbmcvfs', xbmcvfs),
+    ):
+        sys.modules[name] = mod
+
+    return FakeAddon(), xbmc, xbmcgui, xbmcplugin, xbmcvfs
+
+
+class _FakeOAuth(object):
+    def __init__(self, signed_in=False):
+        self._signed_in = signed_in
+
+    def is_configured(self):
+        return True
+
+    def is_signed_in(self):
+        return self._signed_in
+
+    def sign_out(self):
+        self._signed_in = False
+
+
+class _FakeClient(object):
+    def get_radio(self, vid, limit=30):
+        return [{'video_id': 'dQw4w9WgXcQ', 'title': 'Radio Pick', 'artist': 'Rick', 'duration': 213}]
+
+    def get_charts(self, country='US'):
+        return {'songs': [{'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}]}
+
+    def find_official_music_video(self, title, artist, audio_video_id=''):
+        if title == 'Instant Crush':
+            return 'a5uQMwRMHcs'
+        return None
+
+    def resolve_audio_stream(self, video_id, preferred_codec='opus'):
+        return {
+            'url': 'https://rr1.googlevideo.com/audio/%s' % video_id,
+            'mime': 'audio/webm',
+            'itag': 251,
+            'bitrate': 165000,
+            'duration': 337,
+            'headers': {'User-Agent': 'TestUA'},
+            'client': 'android_testsuite',
+        }
+
+    def resolve_video_playback(self, video_id):
+        return {
+            'adaptive_formats': [
+                {
+                    'itag': 315,
+                    'url': 'https://rr1.googlevideo.com/v/%s' % video_id,
+                    'mimeType': 'video/webm; codecs="vp9"',
+                    'width': 3840,
+                    'height': 2160,
+                    'fps': 60,
+                    'bitrate': 20000000,
+                    'approxDurationMs': '337000',
+                    'initRange': {'start': '0', 'end': '200'},
+                    'indexRange': {'start': '201', 'end': '900'},
+                },
+                {
+                    'itag': 140,
+                    'url': 'https://rr1.googlevideo.com/a/%s' % video_id,
+                    'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+                    'bitrate': 131000,
+                    'audioChannels': 2,
+                    'audioSampleRate': '44100',
+                    'approxDurationMs': '337000',
+                    'initRange': {'start': '0', 'end': '200'},
+                    'indexRange': {'start': '201', 'end': '900'},
+                },
+            ],
+            'hls_url': '',
+            'progressive_url': '',
+            'duration': 337,
+            'headers': {'User-Agent': 'TestUA'},
+            'client': 'android_testsuite',
+        }
+
+
+class PluginTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _make_plugin(self, settings=None, signed_in=False):
+        addon, xbmc, xbmcgui, xbmcplugin, xbmcvfs = _install_kodi_stubs(self._tmp.name, settings)
+        sys.modules.pop('plugin', None)
+        plugin_mod = importlib.import_module('plugin')
+        home = xbmcgui.Window(10000)
+        plug = plugin_mod.YTMPlugin(
+            addon=addon,
+            xbmc_mod=xbmc,
+            xbmcgui_mod=xbmcgui,
+            xbmcplugin_mod=xbmcplugin,
+            xbmcvfs_mod=xbmcvfs,
+            oauth=_FakeOAuth(signed_in=signed_in),
+            client=_FakeClient(),
+            home_win=home,
+        )
+        return plug, xbmcplugin, home
+
+    def test_root_menu_adapts_to_auth_state(self):
+        plug_out, xp_out, _ = self._make_plugin(signed_in=False)
+        plug_out.dispatch('plugin://plugin.audio.ytm4k/', 1)
+        urls_out = [u for u, _li, _f in xp_out.entries]
+        self.assertNotIn('plugin://plugin.audio.ytm4k/liked', urls_out)
+        self.assertIn('plugin://plugin.audio.ytm4k/auth/start', urls_out)
+
+        plug_in, xp_in, _ = self._make_plugin(signed_in=True)
+        plug_in.dispatch('plugin://plugin.audio.ytm4k/', 1)
+        urls_in = [u for u, _li, _f in xp_in.entries]
+        self.assertIn('plugin://plugin.audio.ytm4k/liked', urls_in)
+        self.assertIn('plugin://plugin.audio.ytm4k/albums', urls_in)
+        self.assertNotIn('plugin://plugin.audio.ytm4k/auth/start', urls_in)
+
+    def test_play_audio_uses_local_proxy_and_records_history(self):
+        plug, xp, home = self._make_plugin(settings={'playback_mode': 'audio_only'})
+        home.setProperty('YTM4K.HttpPort', '8765')
+        plug.dispatch('plugin://plugin.audio.ytm4k/play', 1, '?video_id=khnokW3Mw24&title=Instant+Crush&artist=Daft+Punk')
+        self.assertEqual(len(xp.resolved), 1)
+        ok, li = xp.resolved[0]
+        self.assertTrue(ok)
+        self.assertEqual(li.path, 'http://127.0.0.1:8765/audio/khnokW3Mw24')
+        self.assertEqual(home.getProperty('YTM4K.IsVideo'), '')
+        self.assertEqual(plug.store.get_history()[0]['video_id'], 'khnokW3Mw24')
+
+    def test_play_music_video_builds_dash_mpd_and_falls_back_when_missing(self):
+        plug, xp, home = self._make_plugin(settings={'playback_mode': 'video_when_available'})
+        home.setProperty('YTM4K.HttpPort', '8765')
+        plug.dispatch('plugin://plugin.audio.ytm4k/play', 1, '?video_id=khnokW3Mw24&title=Instant+Crush&artist=Daft+Punk')
+        ok, li = xp.resolved[-1]
+        self.assertTrue(ok)
+        self.assertEqual(li.path, 'http://127.0.0.1:8765/dash/dash-a5uQMwRMHcs.mpd')
+        self.assertEqual(li.props.get('inputstream'), 'inputstream.adaptive')
+        self.assertEqual(home.getProperty('YTM4K.IsVideo'), 'true')
+        self.assertEqual(home.getProperty('YTM4K.VideoId'), 'a5uQMwRMHcs')
+
+        # Track without official music video falls back to PAPlayer audio proxy
+        plug.dispatch('plugin://plugin.audio.ytm4k/play', 1, '?video_id=dQw4w9WgXcQ&title=No+MV+Track&artist=Nobody')
+        ok2, li2 = xp.resolved[-1]
+        self.assertTrue(ok2)
+        self.assertEqual(li2.path, 'http://127.0.0.1:8765/audio/dQw4w9WgXcQ')
+        self.assertEqual(home.getProperty('YTM4K.IsVideo'), '')
+
+
+if __name__ == '__main__':
+    unittest.main()

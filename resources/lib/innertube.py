@@ -1,0 +1,1233 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K - YouTube Music InnerTube client.
+
+    - Catalog: the signed-out WEB_REMIX client. Google rejects OAuth bearer
+      tokens on WEB_REMIX since August 2025 (ytmusicapi#813).
+    - Account: the TVHTML5 client with the Google TV OAuth token, plus the
+      YouTube Data API v3 through oauth.OAuthManager.
+    - Playback: the signed-out no-PO-token player clients that SmartTube uses;
+      they return direct stream URLs.
+
+    Pure standard-library Python; zero Kodi imports. HTTP transports are
+    injectable so tests run offline:
+
+    - opener(url, data, headers, timeout) -> bytes for POST requests.
+    - get_opener(url, headers, timeout) -> bytes for GET requests.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import re
+import time
+import unicodedata
+import urllib.parse
+import urllib.request
+
+import models
+from oauth import OAuthError
+
+
+MUSIC_URL = 'https://music.youtube.com/youtubei/v1/{endpoint}?key={key}&prettyPrint=false'
+TV_URL = 'https://www.youtube.com/youtubei/v1/{endpoint}?alt=json'
+PLAYER_URL = 'https://www.youtube.com/youtubei/v1/{endpoint}?key={key}&prettyPrint=false'
+TIMEOUT = 15
+MAX_PAGES = 50
+_WORKERS = 8
+
+# Public InnerTube client keys (shipped in YouTube's own clients; these are
+# not user credentials). Client versions need periodic bumps, as upstream.
+WEB_REMIX_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30'
+_ANDROID_KEY = 'AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w'
+_IOS_KEY = 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc'
+_TESTSUITE_PARAMS = '2AMB'
+WEB_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36')
+TV_USER_AGENT = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+
+CLIENTS = {
+    'web_remix': {
+        'url': MUSIC_URL,
+        'key': WEB_REMIX_KEY,
+        'client': {'clientName': 'WEB_REMIX', 'clientVersion': '1.20260401.01.00'},
+        'headers': {
+            'User-Agent': WEB_USER_AGENT,
+            'X-YouTube-Client-Name': '67',
+            'X-YouTube-Client-Version': '1.20260401.01.00',
+            'Origin': 'https://music.youtube.com',
+            'Referer': 'https://music.youtube.com/',
+        },
+    },
+    'tvhtml5': {
+        'url': TV_URL,
+        'client': {'clientName': 'TVHTML5', 'clientVersion': '7.20250923.13.00'},
+        'headers': {
+            'User-Agent': TV_USER_AGENT,
+            'X-YouTube-Client-Name': '7',
+            'X-YouTube-Client-Version': '7.20250923.13.00',
+        },
+    },
+    'android_testsuite': {
+        'url': PLAYER_URL,
+        'key': _ANDROID_KEY,
+        'client': {
+            'clientName': 'ANDROID',
+            'clientVersion': '20.10.38',
+            'androidSdkVersion': 32,
+            'osName': 'Android',
+            'osVersion': '15',
+            'platform': 'MOBILE',
+        },
+        'params': _TESTSUITE_PARAMS,
+        'headers': {
+            'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
+            'X-YouTube-Client-Name': '3',
+            'X-YouTube-Client-Version': '20.10.38',
+        },
+    },
+    'ios_testsuite': {
+        'url': PLAYER_URL,
+        'key': _IOS_KEY,
+        'client': {
+            'clientName': 'IOS',
+            'clientVersion': '20.20.7',
+            'deviceMake': 'Apple',
+            'deviceModel': 'iPhone16,2',
+            'osName': 'iOS',
+            'osVersion': '18.5.0.22F76',
+            'platform': 'MOBILE',
+        },
+        'params': _TESTSUITE_PARAMS,
+        'headers': {
+            'User-Agent': ('com.google.ios.youtube/20.20.7 '
+                           '(iPhone16,2; U; CPU iOS 18_5_0 like Mac OS X)'),
+            'X-YouTube-Client-Name': '5',
+            'X-YouTube-Client-Version': '20.20.7',
+        },
+    },
+    'android_vr': {
+        'url': PLAYER_URL,
+        'key': _ANDROID_KEY,
+        'client': {
+            'clientName': 'ANDROID_VR',
+            'clientVersion': '1.65.10',
+            'androidSdkVersion': 34,
+            'deviceMake': 'Oculus',
+            'deviceModel': 'Quest 3',
+            'osName': 'Android',
+            'osVersion': '14',
+        },
+        'headers': {
+            'User-Agent': ('com.google.android.apps.youtube.vr.oculus/1.65.10 '
+                           '(Linux; U; Android 14; eureka-user '
+                           'Build/UP1A.231005.007.A1) gzip'),
+            'X-YouTube-Client-Name': '28',
+            'X-YouTube-Client-Version': '1.65.10',
+        },
+    },
+}
+
+# First playable answer wins; order mirrors plugin.video.youtube defaults
+# for signed-out playback (testsuite clients, then VR).
+PLAYER_CLIENT_ORDER = ('android_testsuite', 'ios_testsuite', 'android_vr')
+
+# WEB_REMIX search filter params (same values as ytmusicapi).
+SEARCH_PARAMS = {
+    'songs': 'EgWKAQIIAWoMEA4QChADEAQQCRAF',
+    'videos': 'EgWKAQIQAWoMEA4QChADEAQQCRAF',
+    'albums': 'EgWKAQIYAWoMEA4QChADEAQQCRAF',
+    'artists': 'EgWKAQIgAWoMEA4QChADEAQQCRAF',
+    'playlists': 'EgeKAQQoAEABagwQDhAKEAMQBBAJEAU%3D',
+}
+_SEARCH_KEYS = {'songs': 'tracks', 'videos': 'videos', 'albums': 'albums',
+                'artists': 'artists', 'playlists': 'playlists'}
+
+RATING_ENDPOINTS = {'LIKE': 'like/like', 'INDIFFERENT': 'like/removelike', 'DISLIKE': 'like/dislike'}
+PREFERRED_AUDIO_ITAGS = {'opus': 251, 'aac': 140}
+
+_VIDEO_TYPES = ('MUSIC_VIDEO_TYPE_OMV', 'MUSIC_VIDEO_TYPE_UGC', 'MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC')
+_PAGE_KINDS = {
+    'MUSIC_PAGE_TYPE_ALBUM': 'album',
+    'MUSIC_PAGE_TYPE_ARTIST': 'artist',
+    'MUSIC_PAGE_TYPE_PLAYLIST': 'playlist',
+    'MUSIC_PAGE_TYPE_USER_CHANNEL': 'channel',
+}
+_TILE_KINDS = {
+    'TILE_CONTENT_TYPE_VIDEO': 'track',
+    'TILE_CONTENT_TYPE_PLAYLIST': 'playlist',
+    'TILE_CONTENT_TYPE_CHANNEL': 'artist',
+}
+# English type labels that lead WEB_REMIX subtitles, for example "Song" or "Album".
+_LABELS = frozenset(('song', 'video', 'album', 'single', 'ep', 'artist', 'playlist',
+                     'episode', 'podcast', 'profile', 'station', 'audiobook'))
+
+_ITEM_KEYS = ('musicResponsiveListItemRenderer', 'musicTwoRowItemRenderer',
+              'playlistPanelVideoWrapperRenderer', 'playlistPanelVideoRenderer', 'tileRenderer')
+_HEADER_KEYS = ('musicResponsiveHeaderRenderer', 'musicDetailHeaderRenderer',
+                'musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer')
+_SEARCH_SHELVES = ('musicShelfRenderer', 'musicShelfContinuation',
+                   'musicCardShelfRenderer', 'itemSectionRenderer')
+# Playlist suggestions load through the section list continuation, which is never followed.
+_PLAYLIST_SHELVES = ('musicPlaylistShelfRenderer', 'musicPlaylistShelfContinuation',
+                     'musicShelfRenderer', 'musicShelfContinuation')
+_ALBUM_SHELVES = ('musicShelfRenderer',)
+_RADIO_SHELVES = ('playlistPanelRenderer', 'playlistPanelContinuation')
+
+_DURATION_RE = re.compile(r'^\d{1,3}(?::\d{2}){1,2}$')
+_YEAR_RE = re.compile(r'^(?:19|20)\d{2}$')
+_COUNT_RE = re.compile(r'^\d[\d.,\s]*[KMB]?\s', re.IGNORECASE)
+_SQUARE_ART_RE = re.compile(r'=w(\d+)-h\1(?=\D|$)')
+_ALBUM_PLAYLIST_RE = re.compile(r'OLAK5uy_[A-Za-z0-9_-]+')
+_SONGS_CHART_RE = re.compile(r'\bsongs?\b', re.IGNORECASE)
+_VIDEOS_CHART_RE = re.compile(r'\bvideos?\b', re.IGNORECASE)
+_TRENDING_CHART_RE = re.compile(r'\btrending\b', re.IGNORECASE)
+_EXTRA_RE = re.compile(r'\s*[\(\[][^\)\]]*[\)\]]')
+_FEAT_RE = re.compile(r'\s+(?:feat\.?|ft\.?|featuring)\s+.*$', re.IGNORECASE)
+_ARTIST_SPLIT_RE = re.compile(r'\s*(?:,|&|\bfeat\.?|\bft\.?)\s*', re.IGNORECASE)
+# Versions that are not the official music video, unless the track title says so.
+_VIDEO_PENALTIES = ('live', 'cover', 'karaoke', 'lyric', 'lyrics', 'remix', 'instrumental',
+                    'reaction', 'acoustic', 'audio', 'visualizer', 'nightcore', 'slowed',
+                    'sped up', '8d', 'tutorial', 'concert', 'teaser', 'trailer')
+_MIN_VIDEO_SCORE = 60
+# Artist page carousels with releases of other artists.
+_OTHER_RELEASES = ('appears on', 'featured on')
+
+
+class InnertubeError(Exception):
+    pass
+
+
+def _default_opener(url, data, headers, timeout):
+    request = urllib.request.Request(url, data=data, headers=headers, method='POST')
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+# --- Untrusted JSON helpers ---
+
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value):
+    return value if isinstance(value, list) else []
+
+
+def _str(value):
+    return value if isinstance(value, str) else ''
+
+
+def _int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _seconds(value):
+    """Whole seconds from a digit string or an int; Kodi takes a duration as a C int."""
+    if isinstance(value, str):
+        value = int(value) if value.isascii() and value.isdigit() and len(value) <= 10 else 0
+    return _int(value) if _int(value) < 2 ** 31 else 0
+
+
+def _get(obj, *path):
+    for step in path:
+        if isinstance(step, int):
+            if not isinstance(obj, list) or not -len(obj) <= step < len(obj):
+                return None
+            obj = obj[step]
+        elif isinstance(obj, dict):
+            obj = obj.get(step)
+        else:
+            return None
+    return obj
+
+
+def _find(obj, keys):
+    """Yield (key, dict) under any of keys in document order; matches are not searched."""
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if key in keys and isinstance(value, dict):
+                yield key, value
+            else:
+                yield from _find(value, keys)
+    elif isinstance(obj, list):
+        for entry in obj:
+            yield from _find(entry, keys)
+
+
+def _first(obj, key):
+    """Return the first non-empty dict or list stored under key, else None."""
+    if isinstance(obj, dict):
+        value = obj.get(key)
+        if isinstance(value, (dict, list)) and value:
+            return value
+        for value in obj.values():
+            found = _first(value, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for entry in obj:
+            found = _first(entry, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _runs(node):
+    node = _dict(node)
+    runs = [run for run in _list(node.get('runs')) if isinstance(run, dict)]
+    if not runs and _str(node.get('simpleText')):
+        runs = [{'text': node['simpleText']}]
+    return runs
+
+
+def _text(node):
+    return ''.join(_str(run.get('text')) for run in _runs(node)).strip()
+
+
+def _browse_info(navigation):
+    endpoint = _dict(_get(navigation, 'browseEndpoint'))
+    page_type = _get(endpoint, 'browseEndpointContextSupportedConfigs',
+                     'browseEndpointContextMusicConfig', 'pageType')
+    return _str(endpoint.get('browseId')), _str(page_type), _str(endpoint.get('params'))
+
+
+def _watch_info(navigation):
+    endpoint = _dict(_get(navigation, 'watchEndpoint'))
+    video_type = _get(endpoint, 'watchEndpointMusicSupportedConfigs',
+                      'watchEndpointMusicConfig', 'musicVideoType')
+    return _str(endpoint.get('videoId')), _str(endpoint.get('playlistId')), _str(video_type)
+
+
+def _browse_kind(browse_id, page_type):
+    if page_type:
+        return _PAGE_KINDS.get(page_type, '')
+    if browse_id.startswith('MPRE'):
+        return 'album'
+    if browse_id.startswith('UC'):
+        return 'artist'
+    if browse_id.startswith('VL'):
+        return 'playlist'
+    return ''
+
+
+def _strip_vl(browse_id):
+    return browse_id[2:] if browse_id.startswith('VL') else browse_id
+
+
+def _count(text):
+    match = re.match(r'\s*(\d[\d,.\s]*)', text or '')
+    digits = re.sub(r'\D', '', match.group(1)) if match else ''
+    return int(digits) if digits and len(digits) <= 9 else 0
+
+
+def _art(thumbnails):
+    """Largest thumbnail; square googleusercontent art is upscaled for 4K skins."""
+    url = models.best_thumbnail(thumbnails)
+    if 'googleusercontent.com' in url or 'ggpht.com' in url:
+        url = _SQUARE_ART_RE.sub('=w1200-h1200', url, count=1)
+    return url
+
+
+def _thumbs(*nodes):
+    for node in nodes:
+        found = _first(node, 'thumbnails')
+        if isinstance(found, list):
+            return found
+    return []
+
+
+def _parse_runs(runs):
+    """Split subtitle runs into artists, album, year, duration, type label and texts."""
+    info = {'artists': [], 'album': None, 'year': 0, 'duration': 0, 'label': '', 'texts': []}
+    segments = [[]]
+    for run in runs:
+        if _str(run.get('text')).strip() == '\u2022':
+            segments.append([])
+        else:
+            segments[-1].append(run)
+    for index, segment in enumerate(segments):
+        text = ''.join(_str(run.get('text')) for run in segment).strip()
+        if not text:
+            continue
+        linked = False
+        for run in segment:
+            browse_id, page_type, _ = _browse_info(run.get('navigationEndpoint'))
+            kind = _browse_kind(browse_id, page_type)
+            name = _str(run.get('text')).strip()
+            if kind in ('artist', 'channel') and name:
+                info['artists'].append({'name': name, 'id': browse_id})
+                linked = True
+            elif kind == 'album' and name:
+                info['album'] = {'name': name, 'id': browse_id}
+                linked = True
+        if linked:
+            continue
+        if index == 0 and text.casefold() in _LABELS:
+            info['label'] = text.casefold()
+        elif _DURATION_RE.match(text):
+            info['duration'] = models.parse_duration_seconds(text)
+        elif _YEAR_RE.match(text):
+            info['year'] = int(text)
+        else:
+            info['texts'].append(text)
+    return info
+
+
+def _raw(kind, title, info, thumbnails, video_id='', browse_id='', params='',
+         video_type='', track_number=0, set_video_id='', playlist_id=''):
+    """Intermediate item shared by every renderer parser."""
+    if kind == 'playlist':
+        browse_id = _strip_vl(browse_id)
+        playlist_id = playlist_id or browse_id
+    return {
+        'kind': kind,
+        'id': video_id if kind == 'track' else browse_id,
+        'video_id': video_id,
+        'browse_id': browse_id,
+        'params': params,
+        'music_video_type': video_type,
+        'title': title,
+        'artists': info['artists'],
+        'album': info['album'],
+        'year': info['year'],
+        'duration': info['duration'],
+        'label': info['label'],
+        'texts': info['texts'],
+        'thumbnail': _art(thumbnails),
+        'track_number': track_number,
+        'set_video_id': set_video_id,
+        'playlist_id': playlist_id,
+        'video_counterpart_id': '',
+    }
+
+
+def _kind(item_browse, video_id, video_type, title_browse):
+    if item_browse[0]:
+        return _browse_kind(item_browse[0], item_browse[1])
+    if video_id:
+        return '' if video_type == 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE' else 'track'
+    return _browse_kind(title_browse[0], title_browse[1])
+
+
+def _play_playlist_id(*nodes):
+    for node in nodes:
+        endpoint = _first(node, 'watchPlaylistEndpoint')
+        if isinstance(endpoint, dict) and _str(endpoint.get('playlistId')):
+            return endpoint['playlistId']
+    return ''
+
+
+def _responsive(renderer):
+    columns = [_get(column, 'musicResponsiveListItemFlexColumnRenderer', 'text')
+               for column in _list(renderer.get('flexColumns'))]
+    title_runs = _runs(columns[0]) if columns else []
+    subtitle_runs = []
+    for column in columns[1:]:
+        runs = _runs(column)
+        if runs and subtitle_runs:
+            subtitle_runs.append({'text': ' \u2022 '})
+        subtitle_runs.extend(runs)
+    info = _parse_runs(subtitle_runs)
+    for column in _list(renderer.get('fixedColumns')):
+        text = _text(_get(column, 'musicResponsiveListItemFixedColumnRenderer', 'text'))
+        if _DURATION_RE.match(text):
+            info['duration'] = models.parse_duration_seconds(text)
+    title_nav = _get(title_runs, 0, 'navigationEndpoint')
+    video_id, _, video_type = _watch_info(title_nav)
+    overlay = _get(renderer, 'overlay', 'musicItemThumbnailOverlayRenderer', 'content',
+                   'musicPlayButtonRenderer', 'playNavigationEndpoint')
+    overlay_id, _, overlay_type = _watch_info(overlay)
+    video_id = _str(_get(renderer, 'playlistItemData', 'videoId')) or video_id or overlay_id
+    video_type = video_type or overlay_type
+    item_browse = _browse_info(renderer.get('navigationEndpoint'))
+    title_browse = _browse_info(title_nav)
+    kind = _kind(item_browse, video_id, video_type, title_browse)
+    browse_id, _, params = item_browse if item_browse[0] else title_browse
+    index = _text(renderer.get('index'))
+    return _raw(kind, ''.join(_str(run.get('text')) for run in title_runs).strip(), info,
+                _thumbs(renderer.get('thumbnail')), video_id=video_id, browse_id=browse_id,
+                params=params, video_type=video_type,
+                track_number=int(index) if index.isdigit() else 0,
+                set_video_id=_str(_get(renderer, 'playlistItemData', 'playlistSetVideoId')),
+                playlist_id=_play_playlist_id(renderer.get('overlay')))
+
+
+def _two_row(renderer):
+    navigation = renderer.get('navigationEndpoint')
+    item_browse = _browse_info(navigation)
+    video_id, _, video_type = _watch_info(navigation)
+    title_runs = _runs(renderer.get('title'))
+    title_browse = _browse_info(_get(title_runs, 0, 'navigationEndpoint'))
+    kind = _kind(item_browse, video_id, video_type, title_browse)
+    browse_id, _, params = item_browse if item_browse[0] else title_browse
+    return _raw(kind, _text(renderer.get('title')), _parse_runs(_runs(renderer.get('subtitle'))),
+                _thumbs(renderer.get('thumbnailRenderer')), video_id=video_id,
+                browse_id=browse_id, params=params, video_type=video_type,
+                playlist_id=_play_playlist_id(renderer.get('thumbnailOverlay')))
+
+
+def _panel(renderer):
+    renderer = _dict(renderer)
+    video_id, _, video_type = _watch_info(renderer.get('navigationEndpoint'))
+    video_id = _str(renderer.get('videoId')) or video_id
+    if not video_id:
+        return None
+    info = _parse_runs(_runs(renderer.get('longBylineText')))
+    length = _text(renderer.get('lengthText'))
+    if _DURATION_RE.match(length):
+        info['duration'] = models.parse_duration_seconds(length)
+    return _raw('track', _text(renderer.get('title')), info, _thumbs(renderer.get('thumbnail')),
+                video_id=video_id, video_type=video_type)
+
+
+def _panel_wrapper(renderer):
+    """An ATV song with its OMV music video counterpart, or the reverse."""
+    item = _panel(_get(renderer, 'primaryRenderer', 'playlistPanelVideoRenderer'))
+    counterpart = _get(renderer, 'counterpart', 0, 'counterpartRenderer', 'playlistPanelVideoRenderer')
+    other = _panel(counterpart) if counterpart else None
+    if item and other and other['video_id'] != item['video_id']:
+        item['video_counterpart_id'] = other['video_id']
+    return item
+
+
+def _tile(renderer):
+    """TVHTML5 tile (library pages of the TV client)."""
+    command = renderer.get('onSelectCommand')
+    video_id, _, video_type = _watch_info(command)
+    browse_id, page_type, params = _browse_info(command)
+    content_id = _str(renderer.get('contentId'))
+    kind = _TILE_KINDS.get(_str(renderer.get('contentType'))) or _kind(
+        (browse_id, page_type, params), video_id, video_type, ('', '', ''))
+    metadata = _dict(_get(renderer, 'metadata', 'tileMetadataRenderer'))
+    runs = []
+    for line in _list(metadata.get('lines')):
+        for entry in _list(_get(line, 'lineRenderer', 'items')):
+            text = _text(_get(entry, 'lineItemRenderer', 'text'))
+            if text and text != '\u2022':
+                if runs:
+                    runs.append({'text': ' \u2022 '})
+                runs.append({'text': text})
+    info = _parse_runs(runs)
+    header = _dict(_get(renderer, 'header', 'tileHeaderRenderer'))
+    for overlay in _list(header.get('thumbnailOverlays')):
+        length = _text(_get(overlay, 'thumbnailOverlayTimeStatusRenderer', 'text'))
+        if _DURATION_RE.match(length):
+            info['duration'] = models.parse_duration_seconds(length)
+    if kind == 'track':
+        video_id = video_id or content_id
+    else:
+        browse_id = browse_id or content_id
+    return _raw(kind, _text(metadata.get('title')), info, _thumbs(header.get('thumbnail')),
+                video_id=video_id, browse_id=browse_id, params=params, video_type=video_type)
+
+
+def _card(renderer):
+    """Top result card of an unfiltered search."""
+    title_runs = _runs(renderer.get('title'))
+    navigation = _get(title_runs, 0, 'navigationEndpoint') or renderer.get('onTap')
+    video_id, _, video_type = _watch_info(navigation)
+    browse = _browse_info(navigation)
+    kind = _kind(browse, video_id, video_type, ('', '', ''))
+    return _raw(kind, _text(renderer.get('title')), _parse_runs(_runs(renderer.get('subtitle'))),
+                _thumbs(renderer.get('thumbnail')), video_id=video_id, browse_id=browse[0],
+                params=browse[2], video_type=video_type)
+
+
+_PARSERS = {
+    'musicResponsiveListItemRenderer': _responsive,
+    'musicTwoRowItemRenderer': _two_row,
+    'playlistPanelVideoWrapperRenderer': _panel_wrapper,
+    'playlistPanelVideoRenderer': _panel,
+    'tileRenderer': _tile,
+}
+
+
+def _items(data, shelf_keys=None):
+    """Parse item renderers in the given shelves (or the whole response)."""
+    if shelf_keys is None:
+        roots = [data]
+    else:
+        roots = [node for _, node in _find(data, tuple(shelf_keys) + ('appendContinuationItemsAction',))]
+    items = []
+    for root in roots:
+        for key, renderer in _find(root, _ITEM_KEYS):
+            raw = _PARSERS[key](renderer)
+            if raw and raw['kind'] and raw['id']:
+                items.append(raw)
+    return items
+
+
+def _next_token(data, shelf_keys=None):
+    """Return (token, legacy) for the next page of the given shelves."""
+    if shelf_keys is None:
+        for key, node in _find(data, ('nextContinuationData', 'nextRadioContinuationData',
+                                      'continuationCommand')):
+            token = _str(node.get('continuation') or node.get('token'))
+            if token:
+                return token, key != 'continuationCommand'
+        return '', False
+    for _, shelf in _find(data, tuple(shelf_keys) + ('appendContinuationItemsAction',)):
+        for entry in _list(shelf.get('continuations')):
+            for name in ('nextContinuationData', 'nextRadioContinuationData'):
+                token = _str(_get(entry, name, 'continuation'))
+                if token:
+                    return token, True
+        for item in reversed(_list(shelf.get('contents') or shelf.get('continuationItems'))):
+            command = _first(_get(item, 'continuationItemRenderer'), 'continuationCommand')
+            token = _str(_get(command, 'token'))
+            if token:
+                return token, False
+    return '', False
+
+
+def _header(data):
+    for _, header in _find(data, _HEADER_KEYS):
+        info = _parse_runs(_runs(header.get('subtitle')))
+        strapline = _parse_runs(_runs(header.get('straplineTextOne')))
+        artists = info['artists'] or strapline['artists']
+        if not artists and strapline['texts']:
+            artists = [{'name': strapline['texts'][0], 'id': ''}]
+        description = header.get('description')
+        return {
+            'title': _text(header.get('title')),
+            'artists': artists,
+            'year': info['year'],
+            'texts': info['texts'],
+            'count': _count(_text(header.get('secondSubtitle'))),
+            'description': (_text(description)
+                            or _text(_get(description, 'musicDescriptionShelfRenderer', 'description'))),
+            'subscribers': _text(_first(header, 'subscriberCountText')),
+            'thumbnails': _thumbs(header.get('thumbnail'), header.get('foregroundThumbnail')),
+        }
+    return {'title': '', 'artists': [], 'year': 0, 'texts': [], 'count': 0,
+            'description': '', 'subscribers': '', 'thumbnails': []}
+
+
+def _carousel_header(shelf):
+    header = _dict(_get(shelf, 'header', 'musicCarouselShelfBasicHeaderRenderer'))
+    title_runs = _runs(header.get('title'))
+    more = _browse_info(_get(title_runs, 0, 'navigationEndpoint'))
+    if not more[0]:
+        more = _browse_info(_get(header, 'moreContentButton', 'buttonRenderer', 'navigationEndpoint'))
+    return _text(header.get('title')), more
+
+
+def _names(artists):
+    return ', '.join(artist['name'] for artist in artists if artist.get('name'))
+
+
+def _track(raw):
+    artists = raw['artists']
+    if not artists:
+        fallback = next((text for text in raw['texts'] if not _COUNT_RE.match(text)), '')
+        artists = [{'name': fallback, 'id': ''}] if fallback else []
+    return models.normalize_track({
+        'video_id': raw['video_id'],
+        'title': raw['title'],
+        'artists': artists,
+        'album': raw['album'] or '',
+        'duration': raw['duration'],
+        'year': raw['year'],
+        'track_number': raw['track_number'],
+        'thumbnail': raw['thumbnail'],
+        'is_video': raw['music_video_type'] in _VIDEO_TYPES or raw['label'] == 'video',
+        'video_counterpart_id': raw['video_counterpart_id'],
+        'set_video_id': raw['set_video_id'],
+    })
+
+
+def _collection(raw, kind):
+    return models.normalize_collection({
+        'id': raw['id'],
+        'title': raw['title'],
+        'subtitle': _names(raw['artists']) or ' \u2022 '.join(raw['texts']),
+        'year': raw['year'],
+        'thumbnail': raw['thumbnail'],
+        'playlist_id': raw['playlist_id'],
+        'params': raw['params'],
+    }, kind)
+
+
+def _dedupe_key(track):
+    return (' '.join(track['title'].lower().split()), track['duration'] // 3)
+
+
+def _words(text):
+    text = unicodedata.normalize('NFKD', str(text or '').casefold())
+    return ' '.join(re.findall(r'[^\W_]+', ''.join(
+        char for char in text if not unicodedata.combining(char))))
+
+
+def _contains(haystack, needle):
+    return bool(needle) and (' %s ' % needle) in (' %s ' % haystack)
+
+
+def _score_video(raw, core, artist, original):
+    """Score one official-music-video candidate; None when it is another song."""
+    title = _words(raw['title'])
+    channel = _words(_names(raw['artists']))
+    if not _contains(title, core):
+        return None
+    compact_artist = artist.replace(' ', '')
+    compact_channel = channel.replace(' ', '')
+    if not (_contains(title, artist) or _contains(channel, artist)
+            or (compact_artist and compact_artist in compact_channel)):
+        return None
+    label = ' '.join(title.replace(core, ' ', 1).replace(artist, ' ', 1).split())
+    is_omv = raw['music_video_type'] == 'MUSIC_VIDEO_TYPE_OMV'
+    is_vevo = compact_channel.endswith('vevo')
+    own_channel = channel == artist
+    if not (is_omv or is_vevo or own_channel or 'official' in label.split()
+            or _contains(label, 'music video')):
+        return None
+    score = 100
+    if _contains(label, 'official music video'):
+        score += 60
+    elif _contains(label, 'official video'):
+        score += 40
+    elif _contains(label, 'music video'):
+        score += 20
+    elif _contains(label, 'official'):
+        score += 10
+    score += 40 if is_omv else 0
+    score += 30 if is_vevo else 0
+    score += 20 if own_channel else 0
+    for term in _VIDEO_PENALTIES:
+        if _contains(label, term) and not _contains(original, term):
+            score -= 80
+    return score
+
+
+class YTMClient(object):
+    """YouTube Music catalog, account, and playback resolution."""
+
+    def __init__(self, language='en', region='US', oauth=None, opener=None, get_opener=None):
+        self.language = language or 'en'
+        self.region = region or 'US'
+        self.oauth = oauth
+        self._opener = opener or _default_opener
+        self._get_opener = get_opener
+
+    # --- Transport ---
+
+    def _post(self, client_name, endpoint, payload, suffix='', token=None, hl=None):
+        config = CLIENTS[client_name]
+        client = dict(config['client'], hl=hl or self.language, gl=self.region)
+        body = {'context': {'client': client}}
+        if config.get('params'):
+            body['params'] = config['params']
+        body.update(payload or {})
+        url = config['url'].format(endpoint=endpoint, key=config.get('key', '')) + suffix
+        headers = {'Content-Type': 'application/json'}
+        headers.update(config['headers'])
+        if token:
+            headers['Authorization'] = 'Bearer ' + token
+            headers['X-Goog-Request-Time'] = str(int(time.time()))
+        try:
+            raw = self._opener(url, json.dumps(body).encode('utf-8'), headers, TIMEOUT)
+            data = json.loads(raw.decode('utf-8'))
+        except (OSError, ValueError) as exc:
+            # URLError and HTTPError are OSError; JSON and UTF-8 errors are ValueError.
+            raise InnertubeError('%s %s request failed: %s' % (client_name, endpoint, exc))
+        if not isinstance(data, dict):
+            raise InnertubeError('%s %s returned no JSON object' % (client_name, endpoint))
+        return data
+
+    def _pages(self, client_name, endpoint, payload, shelf_keys, token=None):
+        """Yield the first response and each continuation page of the given shelves."""
+        data = self._post(client_name, endpoint, payload, token=token)
+        seen = set()
+        for _ in range(MAX_PAGES):
+            yield data
+            continuation, legacy = _next_token(data, shelf_keys)
+            if not continuation or continuation in seen:
+                return
+            seen.add(continuation)
+            if legacy and client_name == 'web_remix':
+                quoted = urllib.parse.quote(continuation, safe='')
+                data = self._post(client_name, endpoint, payload, token=token,
+                                  suffix='&ctoken=%s&continuation=%s' % (quoted, quoted))
+            else:
+                data = self._post(client_name, endpoint, {'continuation': continuation}, token=token)
+
+    def _browse(self, browse_id, params='', hl=None):
+        payload = {'browseId': browse_id}
+        if params:
+            payload['params'] = params
+        return self._post('web_remix', 'browse', payload, hl=hl)
+
+    # --- Signed-out WEB_REMIX catalog ---
+
+    def _search_raws(self, query, filter_type):
+        payload = {'query': query}
+        if filter_type:
+            payload['params'] = SEARCH_PARAMS[filter_type]
+        for page in self._pages('web_remix', 'search', payload, _SEARCH_SHELVES):
+            yield [_card(card) for _, card in _find(page, ('musicCardShelfRenderer',))] \
+                + _items(page, _SEARCH_SHELVES)
+            if not filter_type:
+                return
+
+    def search(self, query, filter_type=None, limit=40):
+        results = {'tracks': [], 'albums': [], 'artists': [], 'playlists': [], 'videos': []}
+        if filter_type is not None and filter_type not in SEARCH_PARAMS:
+            raise ValueError('Unknown search filter: %s' % filter_type)
+        query = str(query or '').strip()
+        if not query or limit <= 0:
+            return results
+        target = _SEARCH_KEYS.get(filter_type)
+        seen = set()
+        for raws in self._search_raws(query, filter_type):
+            for raw in raws:
+                if raw['kind'] == 'track':
+                    entry = _track(raw)
+                    if entry is None:
+                        continue
+                    if filter_type in ('songs', 'videos'):
+                        entry['is_video'] = filter_type == 'videos'
+                    key = 'videos' if entry['is_video'] else 'tracks'
+                elif raw['kind'] in ('album', 'artist', 'playlist'):
+                    key = raw['kind'] + 's'
+                    entry = _collection(raw, raw['kind'])
+                else:
+                    continue
+                if (target and key != target) or (key, entry['id']) in seen:
+                    continue
+                seen.add((key, entry['id']))
+                if len(results[key]) < limit:
+                    results[key].append(entry)
+            if target and len(results[target]) >= limit:
+                break
+        return results
+
+    def get_charts(self, country=None):
+        """Chart songs, videos, artists, and chart playlists for a country code."""
+        payload = {'browseId': 'FEmusic_charts'}
+        if country:
+            payload['formData'] = {'selectedValues': [country]}
+        # Chart playlist titles follow hl; match English titles, as SmartTube does.
+        data = self._post('web_remix', 'browse', payload, hl='en')
+        charts = {'songs': [], 'videos': [], 'artists': [], 'playlists': []}
+        seen = set()
+        for raw in _items(data):
+            if raw['kind'] == 'track':
+                entry = _track(raw)
+                key = 'videos' if entry and entry['is_video'] else 'songs'
+            elif raw['kind'] in ('artist', 'playlist'):
+                entry = _collection(raw, raw['kind'])
+                key = raw['kind'] + 's'
+            else:
+                continue
+            if entry and (key, entry['id']) not in seen:
+                seen.add((key, entry['id']))
+                charts[key].append(entry)
+        # Since 2024 the song and video charts are playlists on the charts page.
+        for key, pattern in (('songs', _SONGS_CHART_RE), ('songs', _TRENDING_CHART_RE),
+                             ('videos', _VIDEOS_CHART_RE), ('videos', _TRENDING_CHART_RE)):
+            if charts[key]:
+                continue
+            playlist = next((entry for entry in charts['playlists']
+                             if pattern.search(entry['title'])), None)
+            if playlist is None:
+                continue
+            try:
+                charts[key] = self.get_playlist(playlist['id'], limit=100)['tracks']
+            except InnertubeError:
+                continue
+            if key == 'videos':
+                for track in charts[key]:
+                    track['is_video'] = True
+        return charts
+
+    def get_explore(self):
+        data = self._browse('FEmusic_explore')
+        new_releases = []
+        for _, shelf in _find(data, ('musicCarouselShelfRenderer',)):
+            if _carousel_header(shelf)[1][0] == 'FEmusic_new_releases_albums':
+                new_releases = [raw for raw in _items(shelf) if raw['kind'] == 'album']
+                break
+        else:
+            new_releases = [raw for raw in _items(data) if raw['kind'] == 'album']
+        moods = []
+        for _, button in _find(data, ('musicNavigationButtonRenderer',)):
+            browse_id, _, params = _browse_info(button.get('clickCommand'))
+            if browse_id == 'FEmusic_moods_and_genres_category' and params:
+                mood = models.normalize_collection(
+                    {'id': params, 'title': _text(button.get('buttonText')), 'params': params}, 'mood')
+                if mood:
+                    moods.append(mood)
+        return {'new_releases': [_collection(raw, 'album') for raw in new_releases], 'moods': moods}
+
+    def get_mood_playlists(self, params):
+        data = self._browse('FEmusic_moods_and_genres_category', params=params)
+        playlists, seen = [], set()
+        for raw in _items(data):
+            if raw['kind'] == 'playlist' and raw['id'] not in seen:
+                seen.add(raw['id'])
+                playlists.append(_collection(raw, 'playlist'))
+        return playlists
+
+    def get_album(self, browse_id):
+        data = self._browse(browse_id)
+        header = _header(data)
+        art = _art(header['thumbnails'])
+        tracks = []
+        for position, raw in enumerate(_items(data, _ALBUM_SHELVES), 1):
+            if raw['kind'] != 'track':
+                continue
+            raw['album'] = {'name': header['title'], 'id': browse_id}
+            raw['year'] = raw['year'] or header['year']
+            raw['thumbnail'] = art or raw['thumbnail']
+            raw['artists'] = raw['artists'] or header['artists']
+            raw['track_number'] = raw['track_number'] or position
+            track = _track(raw)
+            if track:
+                tracks.append(track)
+        if not header['title'] and not tracks:
+            raise InnertubeError('Album %s not found' % browse_id)
+        playlist = _ALBUM_PLAYLIST_RE.search(json.dumps(data))
+        album = models.normalize_collection({
+            'id': browse_id,
+            'title': header['title'],
+            'subtitle': _names(header['artists']),
+            'year': header['year'],
+            'track_count': len(tracks),
+            'thumbnail': art,
+            'playlist_id': playlist.group(0) if playlist else '',
+        }, 'album')
+        album['artist_id'] = next((a['id'] for a in header['artists'] if a.get('id')), '')
+        return {'album': album, 'tracks': tracks}
+
+    def _artist_page(self, channel_id):
+        data = self._browse(channel_id)
+        header = _header(data)
+        name = header['title']
+        top_songs, top_playlist = [], ''
+        for _, shelf in _find(data, ('musicShelfRenderer',)):
+            more = _browse_info(_get(_runs(shelf.get('title')), 0, 'navigationEndpoint'))
+            top_playlist = _strip_vl(more[0]) if more[0].startswith('VL') else ''
+            for raw in _items(shelf):
+                if raw['kind'] == 'track':
+                    raw['artists'] = raw['artists'] or [{'name': name, 'id': channel_id}]
+                    track = _track(raw)
+                    if track:
+                        top_songs.append(track)
+            break
+        # Carousel titles are localized; English titles decide, then YouTube's order
+        # (albums before singles).
+        slots = {}
+        for _, shelf in _find(data, ('musicCarouselShelfRenderer',)):
+            title, more = _carousel_header(shelf)
+            raws = [raw for raw in _items(shelf) if raw['kind'] == 'album']
+            if not raws or title.casefold() in _OTHER_RELEASES:
+                continue
+            if 'single' in title.casefold():
+                slot = 'singles'
+            elif 'albums' not in slots:
+                slot = 'albums'
+            else:
+                slot = 'singles'
+            slots.setdefault(slot, (raws, more))
+        artist = models.normalize_collection({
+            'id': channel_id,
+            'title': name,
+            'subtitle': header['subscribers'],
+            'thumbnail': _art(header['thumbnails']),
+            'playlist_id': top_playlist,
+        }, 'artist')
+        artist['description'] = header['description']
+        return {'artist': artist, 'top_songs': top_songs,
+                'albums': slots.get('albums', ([], None)), 'singles': slots.get('singles', ([], None))}
+
+    def get_artist(self, channel_id):
+        page = self._artist_page(channel_id)
+        name = page['artist']['title']
+
+        def collections(slot):
+            out = []
+            for raw in slot[0]:
+                entry = _collection(raw, 'album')
+                entry['subtitle'] = entry['subtitle'] or name
+                out.append(entry)
+            return out
+
+        return {'artist': page['artist'], 'top_songs': page['top_songs'],
+                'albums': collections(page['albums']), 'singles': collections(page['singles'])}
+
+    def _releases(self, slot):
+        """Every release of a carousel: the 'More' grid when present, else the carousel."""
+        raws, more = slot
+        if more and more[0]:
+            try:
+                full = [raw for raw in _items(self._browse(more[0], params=more[2]))
+                        if raw['kind'] == 'album']
+            except InnertubeError:
+                full = []
+            raws = full or raws
+        return raws
+
+    def _album_tracks(self, browse_id):
+        try:
+            return self.get_album(browse_id)['tracks']
+        except InnertubeError:
+            return []
+
+    def get_artist_all_tracks(self, channel_id, max_albums=25):
+        """One flat, deduplicated song list over the artist's albums and singles."""
+        page = self._artist_page(channel_id)
+        releases, seen_ids = [], set()
+        for raw in self._releases(page['albums']) + self._releases(page['singles']):
+            if raw['id'] not in seen_ids:
+                seen_ids.add(raw['id'])
+                releases.append(raw)
+        # Stable sort: newest first, albums before singles within one year.
+        releases.sort(key=lambda raw: -raw['year'])
+        releases = releases[:max(0, int(max_albums))]
+        album_tracks = []
+        if releases:
+            with ThreadPoolExecutor(max_workers=min(_WORKERS, len(releases))) as pool:
+                album_tracks = list(pool.map(self._album_tracks, [raw['id'] for raw in releases]))
+        merged, seen_keys, seen_videos = [], set(), set()
+        for tracks in album_tracks:
+            for track in tracks:
+                key = _dedupe_key(track)
+                if key in seen_keys or track['video_id'] in seen_videos:
+                    continue
+                seen_keys.add(key)
+                seen_videos.add(track['video_id'])
+                merged.append(track)
+        return merged or page['top_songs']
+
+    def get_playlist(self, playlist_id, limit=200):
+        playlist_id = _strip_vl(str(playlist_id or '').strip())
+        header = _header({})
+        tracks = []
+        error = None
+        try:
+            pages = self._pages('web_remix', 'browse', {'browseId': 'VL' + playlist_id},
+                                _PLAYLIST_SHELVES)
+            for number, page in enumerate(pages):
+                if number == 0:
+                    header = _header(page)
+                for raw in _items(page, _PLAYLIST_SHELVES):
+                    track = _track(raw) if raw['kind'] == 'track' else None
+                    if track and len(tracks) < limit:
+                        tracks.append(track)
+                if len(tracks) >= limit:
+                    break
+        except InnertubeError as exc:
+            error = exc
+        if not tracks and self._signed_in():
+            # Private playlists and Liked Music are empty for the signed-out client.
+            try:
+                tracks = self.oauth.get_playlist_items_data_api(playlist_id, limit=limit)
+                error = None
+            except OAuthError:
+                pass
+        if error is not None and not tracks:
+            raise error
+        playlist = models.normalize_collection({
+            'id': playlist_id,
+            'title': header['title'],
+            'subtitle': _names(header['artists']) or ' \u2022 '.join(header['texts']),
+            'year': header['year'],
+            'track_count': header['count'] or len(tracks),
+            'thumbnail': _art(header['thumbnails']) or (tracks[0]['thumbnail'] if tracks else ''),
+            'playlist_id': playlist_id,
+        }, 'playlist')
+        if playlist:
+            playlist['description'] = header['description']
+        return {'playlist': playlist, 'tracks': tracks}
+
+    def get_radio(self, video_id, limit=30):
+        """Endless radio queue for a song; the seed song comes first."""
+        if not models.valid_video_id(video_id):
+            raise ValueError('Invalid video ID: %r' % (video_id,))
+        payload = {
+            'videoId': video_id,
+            'playlistId': 'RDAMVM' + video_id,
+            'isAudioOnly': True,
+            'enablePersistentPlaylistPanel': True,
+            'tunerSettingValue': 'AUTOMIX_SETTING_NORMAL',
+            'watchEndpointMusicSupportedConfigs': {'watchEndpointMusicConfig': {
+                'hasPersistentPlaylistPanel': True, 'musicVideoType': 'MUSIC_VIDEO_TYPE_ATV'}},
+        }
+        tracks, seen = [], set()
+        for page in self._pages('web_remix', 'next', payload, _RADIO_SHELVES):
+            for raw in _items(page, _RADIO_SHELVES):
+                track = _track(raw) if raw['kind'] == 'track' else None
+                if track and track['video_id'] not in seen:
+                    seen.add(track['video_id'])
+                    tracks.append(track)
+                    if len(tracks) >= limit:
+                        return tracks
+        return tracks
+
+    def find_official_music_video(self, title, artist, audio_video_id=''):
+        """Return the video ID of the song's official music video, or None."""
+        title = str(title or '').strip()
+        artist = str(artist or '').strip()
+        if not title:
+            return None
+        core = _words(_FEAT_RE.sub('', _EXTRA_RE.sub('', title)).strip() or title)
+        primary = _words(_ARTIST_SPLIT_RE.split(artist, maxsplit=1)[0] or artist)
+        query = ' '.join(part for part in (artist, title, 'official music video') if part)
+        raws = next(self._search_raws(query, 'videos'), [])
+        best = None
+        for index, raw in enumerate(raws):
+            if raw['kind'] != 'track' or raw['video_id'] == audio_video_id:
+                continue
+            score = _score_video(raw, core, primary, _words(title))
+            if score is not None and score >= _MIN_VIDEO_SCORE and (best is None or score > best[0]):
+                best = (score, index, raw['video_id'])
+        return best[2] if best else None
+
+    # --- Signed-in TVHTML5 and Data API v3 ---
+
+    def _signed_in(self):
+        if self.oauth is None:
+            return False
+        try:
+            return bool(self.oauth.is_signed_in())
+        except OAuthError:
+            return False
+
+    def _tv_token(self):
+        if not self._signed_in():
+            return None
+        try:
+            return self.oauth.get_access_token()
+        except OAuthError:
+            return None
+
+    def _tv_collect(self, browse_id, kind, limit):
+        token = self._tv_token()
+        if not token:
+            return []
+        kinds = ('artist', 'channel') if kind == 'artist' else (kind,)
+        out, seen = [], set()
+        for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token):
+            for raw in _items(page):
+                if raw['kind'] not in kinds or raw['id'] in seen:
+                    continue
+                entry = _track(raw) if kind == 'track' else _collection(raw, kind)
+                if entry:
+                    seen.add(raw['id'])
+                    out.append(entry)
+                    if len(out) >= limit:
+                        return out
+        return out
+
+    def get_liked_songs(self, limit=100):
+        if not self._signed_in():
+            return []
+        try:
+            tracks = self.oauth.get_liked_songs(limit=limit)
+            if tracks:
+                return tracks
+        except OAuthError:
+            pass
+        return self._tv_collect('FEmusic_liked_videos', 'track', limit)
+
+    def get_library_playlists(self, limit=50):
+        return self._tv_collect('FEmusic_liked_playlists', 'playlist', limit)
+
+    def get_library_albums(self, limit=50):
+        return self._tv_collect('FEmusic_liked_albums', 'album', limit)
+
+    def get_library_artists(self, limit=50):
+        return self._tv_collect('FEmusic_library_corpus_track_artists', 'artist', limit)
+
+    def _tv_action(self, endpoint, payload):
+        token = self._tv_token()
+        if not token:
+            return False
+        try:
+            self._post('tvhtml5', endpoint, payload, token=token)
+        except InnertubeError:
+            return False
+        return True
+
+    def rate_song(self, video_id, rating='LIKE'):
+        endpoint = RATING_ENDPOINTS.get(str(rating or '').upper())
+        if endpoint is None:
+            raise ValueError('Unknown rating: %s' % rating)
+        return self._tv_action(endpoint, {'target': {'videoId': video_id}})
+
+    def subscribe_artist(self, channel_id, subscribe=True):
+        endpoint = 'subscription/subscribe' if subscribe else 'subscription/unsubscribe'
+        return self._tv_action(endpoint, {'channelIds': [channel_id]})
+
+    # --- Playback stream resolution ---
+
+    def player_responses(self, video_id):
+        """Yield (client_name, response) for each player client that can play the video."""
+        for client_name in PLAYER_CLIENT_ORDER:
+            try:
+                data = self._post(client_name, 'player', {
+                    'videoId': video_id, 'contentCheckOk': True, 'racyCheckOk': True})
+            except InnertubeError:
+                continue
+            if _get(data, 'playabilityStatus', 'status') == 'OK':
+                yield client_name, data
+
+    def resolve_audio_stream(self, video_id, preferred_codec='opus'):
+        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+
+        def rank(fmt):
+            mime = _str(fmt.get('mimeType'))
+            family = 'opus' if 'opus' in mime else 'aac' if 'mp4a' in mime else ''
+            return (0 if family == preferred else 1 if family else 2,
+                    1 if _get(fmt, 'audioTrack', 'audioIsDefault') is False else 0,
+                    1 if fmt.get('isDrc') else 0,
+                    0 if fmt.get('itag') == PREFERRED_AUDIO_ITAGS[preferred] else 1,
+                    -_int(fmt.get('bitrate')))
+
+        for client_name, data in self.player_responses(video_id):
+            # Ciphered formats carry signatureCipher instead of url.
+            formats = [fmt for fmt in _list(_get(data, 'streamingData', 'adaptiveFormats'))
+                       if isinstance(fmt, dict) and _str(fmt.get('url'))
+                       and _str(fmt.get('mimeType')).startswith('audio/')]
+            if not formats:
+                continue
+            best = min(formats, key=rank)
+            duration = (_seconds(_str(best.get('approxDurationMs'))) // 1000
+                        or _seconds(_get(data, 'videoDetails', 'lengthSeconds')))
+            return {
+                'url': best['url'],
+                'mime': best['mimeType'].split(';')[0].strip(),
+                'itag': best.get('itag'),
+                'bitrate': _int(best.get('bitrate')),
+                'duration': duration,
+                'headers': {'User-Agent': CLIENTS[client_name]['headers']['User-Agent']},
+                'client': client_name,
+            }
+        raise InnertubeError('No playable audio stream for %s' % video_id)
+
+    def resolve_video_playback(self, video_id):
+        for client_name, data in self.player_responses(video_id):
+            streaming = _dict(data.get('streamingData'))
+            # DASH needs the init and index byte ranges of each adaptive stream.
+            adaptive = [fmt for fmt in _list(streaming.get('adaptiveFormats'))
+                        if isinstance(fmt, dict) and _str(fmt.get('url'))
+                        and fmt.get('initRange') and fmt.get('indexRange')]
+            hls_url = _str(streaming.get('hlsManifestUrl'))
+            progressive = sorted(
+                (fmt for fmt in _list(streaming.get('formats'))
+                 if isinstance(fmt, dict) and _str(fmt.get('url'))),
+                key=lambda fmt: _int(fmt.get('height')), reverse=True)
+            if not (adaptive or hls_url or progressive):
+                continue
+            details = _dict(data.get('videoDetails'))
+            return {
+                'adaptive_formats': adaptive,
+                'hls_url': hls_url,
+                'progressive_url': progressive[0]['url'] if progressive else '',
+                'duration': _seconds(details.get('lengthSeconds')),
+                'headers': {'User-Agent': CLIENTS[client_name]['headers']['User-Agent']},
+                'client': client_name,
+                'video_details': details,
+            }
+        raise InnertubeError('No playable video stream for %s' % video_id)

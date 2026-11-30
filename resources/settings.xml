@@ -1,0 +1,240 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<settings version="1">
+    <section id="plugin.audio.ytm4k">
+        <category id="general" label="32001" help="">
+            <group id="1" label="">
+                <setting id="room_name" type="string" label="32010" help="32011">
+                    <level>0</level>
+                    <default>Kodi YTM4K</default>
+                    <constraints>
+                        <allowempty>false</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>32010</heading>
+                    </control>
+                </setting>
+                <setting id="language" type="string" label="32012" help="">
+                    <level>0</level>
+                    <default>en</default>
+                    <constraints>
+                        <allowempty>false</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>32012</heading>
+                    </control>
+                </setting>
+                <setting id="region" type="string" label="32013" help="">
+                    <level>0</level>
+                    <default>US</default>
+                    <constraints>
+                        <allowempty>false</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>32013</heading>
+                    </control>
+                </setting>
+            </group>
+        </category>
+
+        <category id="account" label="32002" help="">
+            <group id="1" label="">
+                <setting id="oauth_sign_in" type="action" label="32020" help="32021">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/start)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="oauth_sign_out" type="action" label="32022" help="">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/logout)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="oauth_client_id" type="string" label="32023" help="32024">
+                    <level>0</level>
+                    <default/>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="edit" format="string">
+                        <heading>32023</heading>
+                    </control>
+                </setting>
+                <setting id="oauth_client_secret" type="string" label="32025" help="">
+                    <level>0</level>
+                    <default/>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="edit" format="string">
+                        <heading>32025</heading>
+                        <hidden>true</hidden>
+                    </control>
+                </setting>
+            </group>
+        </category>
+
+        <category id="playback" label="32003" help="">
+            <group id="1" label="">
+                <setting id="playback_mode" type="string" label="32030" help="32031">
+                    <level>0</level>
+                    <default>audio_only</default>
+                    <constraints>
+                        <options>
+                            <option label="32032">audio_only</option>
+                            <option label="32033">video_when_available</option>
+                            <option label="32034">always_video</option>
+                        </options>
+                    </constraints>
+                    <control type="list" format="string">
+                        <heading>32030</heading>
+                    </control>
+                </setting>
+                <setting id="audio_codec" type="string" label="32035" help="32036">
+                    <level>0</level>
+                    <default>opus</default>
+                    <constraints>
+                        <options>
+                            <option label="32037">opus</option>
+                            <option label="32038">aac</option>
+                        </options>
+                    </constraints>
+                    <control type="list" format="string">
+                        <heading>32035</heading>
+                    </control>
+                </setting>
+                <setting id="hdr" type="string" label="32039" help="32040">
+                    <level>0</level>
+                    <default>auto</default>
+                    <constraints>
+                        <options>
+                            <option label="32041">auto</option>
+                            <option label="32042">on</option>
+                            <option label="32043">off</option>
+                        </options>
+                    </constraints>
+                    <control type="list" format="string">
+                        <heading>32039</heading>
+                    </control>
+                </setting>
+                <setting id="prebuffer_next" type="boolean" label="32044" help="32045">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="autoplay_radio" type="boolean" label="32046" help="32047">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="fetch_lyrics" type="boolean" label="32048" help="">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+        </category>
+
+        <category id="casting" label="32004" help="">
+            <group id="1" label="">
+                <setting id="webcast_enabled" type="boolean" label="32050" help="32051">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="webcast_port" type="integer" label="32052" help="">
+                    <level>0</level>
+                    <default>8765</default>
+                    <constraints>
+                        <minimum>1024</minimum>
+                        <maximum>65535</maximum>
+                    </constraints>
+                    <control type="edit" format="integer">
+                        <heading>32052</heading>
+                    </control>
+                </setting>
+                <setting id="webcast_lan_access" type="boolean" label="32053" help="32054">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="lan_discovery" type="boolean" label="32055" help="32056">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="lounge_enabled" type="boolean" label="32057" help="32058">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="dial_enabled" type="boolean" label="32059" help="32060">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="link_tv_code" type="action" label="32061" help="32062">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/cast/link)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="show_webcast_qr" type="action" label="32063" help="">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/cast/qr)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+            </group>
+        </category>
+
+        <category id="sponsorblock" label="32005" help="">
+            <group id="1" label="">
+                <setting id="sponsorblock" type="boolean" label="32070" help="32071">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="sponsorblock_music_offtopic" type="boolean" label="32072" help="">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="sponsorblock_intro_outro" type="boolean" label="32073" help="">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="sponsorblock_sponsor" type="boolean" label="32074" help="">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="sponsorblock_notify" type="boolean" label="32075" help="">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+        </category>
+
+        <category id="library" label="32006" help="">
+            <group id="1" label="">
+                <setting id="clear_history" type="action" label="32080" help="">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/manage/?op=clear&amp;list=history)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="clear_searches" type="action" label="32081" help="">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/manage/?op=clear&amp;list=searches)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="clear_cache" type="action" label="32082" help="">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/manage/?op=clear&amp;list=cache)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+            </group>
+        </category>
+    </section>
+</settings>

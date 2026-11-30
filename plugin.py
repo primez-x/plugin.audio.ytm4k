@@ -1,0 +1,850 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K (YouTube Music for Kodi) - Plugin entry point.
+
+    Supports signed-out catalog browsing, Google TV OAuth library access,
+    local history/favorites/playlists, dynamic Home (Quick Picks & Listen Again),
+    Audio-only (PAPlayer) and Music Video (DASH + inputstream.adaptive) playback,
+    synced lyrics, and native on-TV QR code dialogs for Setup, Web-Cast, and
+    YouTube Lounge TV-code pairing.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+import hashlib
+import json
+import os
+import sys
+import time
+from urllib.parse import urlencode
+
+import xbmc
+import xbmcaddon
+import xbmcgui
+import xbmcplugin
+import xbmcvfs
+
+_ADDON_PATH = xbmcaddon.Addon().getAddonInfo('path')
+_LIB_DIR = os.path.join(_ADDON_PATH, 'resources', 'lib')
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+import controller as ctrl_mod  # noqa: E402
+import dash  # noqa: E402
+import discovery  # noqa: E402
+import innertube  # noqa: E402
+import kodi_bridge  # noqa: E402
+import lounge  # noqa: E402
+import lyrics as lyrics_mod  # noqa: E402
+from models import normalize_playback_mode, normalize_track, valid_video_id  # noqa: E402
+import oauth as oauth_mod  # noqa: E402
+import qr  # noqa: E402
+import routes  # noqa: E402
+import store as store_mod  # noqa: E402
+
+
+ADDON_ID = 'plugin.audio.ytm4k'
+
+
+def _kodi_major(xbmc_mod):
+    raw = str(xbmc_mod.getInfoLabel('System.BuildVersion') or '')
+    token = raw.split('.', 1)[0].strip()
+    return int(token) if token.isdigit() else 21
+
+
+def _hdr_enabled(addon, xbmc_mod):
+    mode = (addon.getSetting('hdr') or 'auto').lower()
+    if mode == 'off':
+        return False
+    if mode == 'on':
+        return True
+    return _kodi_major(xbmc_mod) >= 22 and bool(xbmc_mod.getInfoLabel('System.SupportedHDRTypes'))
+
+
+def _show_qr_dialog(xbmcgui_mod, profile_dir, title, subtitle, url_text, code_text=''):
+    """Display a native Kodi dialog with a unique pure-Python QR PNG (avoids texture cache hits)."""
+    digest = hashlib.sha1(url_text.encode('utf-8')).hexdigest()[:10]
+    qr_path = os.path.join(profile_dir, 'qr_%s.png' % digest)
+    try:
+        for fname in os.listdir(profile_dir):
+            if fname.startswith('qr_') and fname.endswith('.png') and fname != ('qr_%s.png' % digest):
+                try:
+                    os.unlink(os.path.join(profile_dir, fname))
+                except OSError:
+                    pass
+        qr.write_png(url_text, qr_path, scale=8, border=4)
+    except Exception:
+        qr_path = ''
+
+    class QRDialog(xbmcgui_mod.WindowDialog):
+        def __init__(self):
+            super(QRDialog, self).__init__()
+            # Centered dark backdrop card (1280x720 virtual coordinate space)
+            self.addControl(xbmcgui_mod.ControlLabel(240, 70, 800, 45, '[B]%s[/B]' % title, alignment=2))
+            self.addControl(xbmcgui_mod.ControlLabel(180, 120, 920, 40, subtitle, alignment=2))
+            if qr_path and os.path.exists(qr_path):
+                self.addControl(xbmcgui_mod.ControlImage(490, 175, 300, 300, qr_path))
+            if code_text:
+                self.addControl(xbmcgui_mod.ControlLabel(240, 495, 800, 45, '[B]%s[/B]' % code_text, alignment=2))
+            self.addControl(xbmcgui_mod.ControlLabel(180, 550, 920, 40, url_text, alignment=2))
+            btn = xbmcgui_mod.ControlButton(540, 610, 200, 48, 'Close')
+            self.addControl(btn)
+            self.setFocus(btn)
+
+        def onControl(self, control):
+            self.close()
+
+        def onAction(self, action):
+            # Back / Escape / PreviousMenu
+            if action.getId() in (9, 10, 92, 110):
+                self.close()
+
+    try:
+        dlg = QRDialog()
+        dlg.doModal()
+        del dlg
+    except Exception:
+        lines = [subtitle, url_text]
+        if code_text:
+            lines.insert(1, 'Code: %s' % code_text)
+        xbmcgui_mod.Dialog().ok(title, '\n'.join(lines))
+
+
+class YTMPlugin(object):
+    """Testable plugin dispatcher encapsulating Kodi add-on routes."""
+
+    def __init__(
+        self,
+        addon=None,
+        xbmc_mod=xbmc,
+        xbmcgui_mod=xbmcgui,
+        xbmcplugin_mod=xbmcplugin,
+        xbmcvfs_mod=xbmcvfs,
+        store=None,
+        oauth=None,
+        client=None,
+        home_win=None,
+    ):
+        self.addon = addon or xbmcaddon.Addon()
+        self.xbmc = xbmc_mod
+        self.xbmcgui = xbmcgui_mod
+        self.xbmcplugin = xbmcplugin_mod
+        self.xbmcvfs = xbmcvfs_mod
+        self.profile_dir = self.xbmcvfs.translatePath(self.addon.getAddonInfo('profile'))
+        self.home = home_win if home_win is not None else self.xbmcgui.Window(10000)
+
+        self.store = store or store_mod.Store(self.profile_dir)
+        # Migrate any secret entered in Kodi settings.xml into 0600 oauth_credentials.json.
+        gui_cid = self.addon.getSetting('oauth_client_id') or ''
+        gui_sec = self.addon.getSetting('oauth_client_secret') or ''
+        if gui_cid and gui_sec:
+            creds = self.store.load_oauth()
+            creds['client_id'] = gui_cid
+            creds['client_secret'] = gui_sec
+            self.store.save_oauth(creds)
+            self.addon.setSetting('oauth_client_secret', '')
+        self.oauth = oauth or oauth_mod.OAuthManager(
+            self.store,
+            client_id=gui_cid,
+            client_secret='',
+        )
+        self.client = client or innertube.YTMClient(
+            language=self.addon.getSetting('language') or 'en',
+            region=self.addon.getSetting('region') or 'US',
+            oauth=self.oauth,
+        )
+        self.ctrl = ctrl_mod.YTMController(
+            store=self.store,
+            oauth=self.oauth,
+            client=self.client,
+            xbmc_mod=self.xbmc,
+            xbmcgui_mod=self.xbmcgui,
+            get_setting=self._get_setting,
+            set_setting=self._set_setting,
+            home_win=self.home,
+            log=self._log,
+        )
+        self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
+
+    def _log(self, msg, level=None):
+        lvl = self.xbmc.LOGINFO if level is None else level
+        self.xbmc.log('[%s] %s' % (ADDON_ID, msg), lvl)
+
+    def _notify(self, msg, duration=3500):
+        self.xbmcgui.Dialog().notification(
+            self.addon.getAddonInfo('name'),
+            str(msg),
+            self.addon.getAddonInfo('icon'),
+            duration,
+        )
+
+    def _loc(self, string_id):
+        return self.addon.getLocalizedString(string_id) or str(string_id)
+
+    def _get_setting(self, key, default=''):
+        val = self.addon.getSetting(key)
+        return val if val not in (None, '') else default
+
+    def _set_setting(self, key, value):
+        self.addon.setSetting(key, str(value))
+
+    def _http_port(self):
+        raw = self.home.getProperty('YTM4K.HttpPort') or self._get_setting('webcast_port', '8765')
+        return int(raw) if str(raw).isdigit() else 8765
+
+    def _add_folder(self, handle, label, path, icon='', thumb='', subtitle='', **params):
+        url = routes.build_url(routes.PLUGIN_BASE, path, **params)
+        li = self.xbmcgui.ListItem(label=label, label2=subtitle)
+        art = {}
+        if thumb or icon:
+            art['icon'] = thumb or icon
+            art['thumb'] = thumb or icon
+            art['poster'] = thumb or icon
+            art['fanart'] = thumb or icon
+        if art:
+            li.setArt(art)
+        self.xbmcplugin.addDirectoryItem(handle, url, li, isFolder=True)
+
+    def _add_action(self, handle, label, path, icon='', thumb='', subtitle='', **params):
+        """Add a non-folder, non-playable action row so Kodi expects no endOfDirectory."""
+        url = routes.build_url(routes.PLUGIN_BASE, path, **params)
+        li = self.xbmcgui.ListItem(label=label, label2=subtitle)
+        art = {}
+        if thumb or icon:
+            art['icon'] = thumb or icon
+            art['thumb'] = thumb or icon
+            art['poster'] = thumb or icon
+            art['fanart'] = thumb or icon
+        if art:
+            li.setArt(art)
+        li.setProperty('IsPlayable', 'false')
+        self.xbmcplugin.addDirectoryItem(handle, url, li, isFolder=False)
+
+    def _add_tracks(self, handle, tracks, fav_ids=None, content='songs', list_context=None):
+        self.xbmcplugin.setContent(handle, content)
+        fav_ids = fav_ids if fav_ids is not None else self.store.favorite_ids()
+        signed_in = self.oauth.is_signed_in()
+        playback_mode = normalize_playback_mode(self._get_setting('playback_mode', 'audio_only'))
+        norm_tracks = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
+
+        # Cache track list briefly for fast-start queue play
+        ctx_key = ''
+        if list_context and norm_tracks:
+            ctx_key = 'listctx:' + list_context
+            self.store.cache_set(ctx_key, norm_tracks, ttl=1800)
+
+        for index, track in enumerate(norm_tracks):
+            vid = track['video_id']
+            if ctx_key:
+                url = routes.build_url(routes.PLUGIN_BASE, 'play_queue', ctx=ctx_key, index=index)
+                is_playable = False
+            else:
+                url = kodi_bridge.track_plugin_url(track)
+                is_playable = True
+            li = kodi_bridge.build_kodi_listitem(self.xbmcgui, track, url=url, is_playable=is_playable)
+            # Context menu
+            cm = []
+            payload_json = json.dumps(track, ensure_ascii=False)
+            cm.append((self._loc(32118), 'RunPlugin(%s)' % routes.build_url(
+                routes.PLUGIN_BASE, 'queue_op', op='next', track=payload_json)))
+            cm.append((self._loc(32119), 'RunPlugin(%s)' % routes.build_url(
+                routes.PLUGIN_BASE, 'queue_op', op='add', track=payload_json)))
+            cm.append((self._loc(32117), 'Container.Update(%s)' % routes.build_url(
+                routes.PLUGIN_BASE, 'radio/' + vid)))
+            if playback_mode == 'audio_only':
+                cm.append((self._loc(32120), 'RunPlugin(%s)' % routes.build_url(
+                    routes.PLUGIN_BASE, 'play_single', video_id=vid, mode='always_video',
+                    title=track['title'], artist=track['artist'], album=track['album'],
+                    duration=track['duration'] or '', thumb=track['thumbnail'])))
+            else:
+                cm.append((self._loc(32121), 'RunPlugin(%s)' % routes.build_url(
+                    routes.PLUGIN_BASE, 'play_single', video_id=vid, mode='audio_only',
+                    title=track['title'], artist=track['artist'], album=track['album'],
+                    duration=track['duration'] or '', thumb=track['thumbnail'])))
+            is_fav = vid in fav_ids
+            cm.append((self._loc(32124 if is_fav else 32123), 'RunPlugin(%s)' % routes.build_url(
+                routes.PLUGIN_BASE, 'manage', op='remove' if is_fav else 'add', list='favorites',
+                id=vid, item='' if is_fav else payload_json)))
+            if signed_in:
+                cm.append((self._loc(32125), 'RunPlugin(%s)' % routes.build_url(
+                    routes.PLUGIN_BASE, 'rate', video_id=vid, rating='LIKE')))
+            if track.get('artist_id'):
+                cm.append((self._loc(32127), 'Container.Update(%s)' % routes.build_url(
+                    routes.PLUGIN_BASE, 'artist/' + track['artist_id'])))
+            if track.get('album_id'):
+                cm.append((self._loc(32128), 'Container.Update(%s)' % routes.build_url(
+                    routes.PLUGIN_BASE, 'album/' + track['album_id'])))
+            cm.append((self._loc(32129), 'RunPlugin(%s)' % routes.build_url(
+                routes.PLUGIN_BASE, 'lyrics', title=track['title'], artist=track['artist'],
+                album=track['album'], duration=track['duration'] or '')))
+            li.addContextMenuItems(cm)
+            self.xbmcplugin.addDirectoryItem(handle, url, li, isFolder=False, totalItems=len(norm_tracks))
+
+    # --- Route Handlers ---
+
+    def _root(self, handle):
+        signed_in = self.oauth.is_signed_in()
+        mode = normalize_playback_mode(self._get_setting('playback_mode', 'audio_only'))
+        mode_tag = {'audio_only': 'Audio', 'video_when_available': 'Music Video', 'always_video': 'Video'}[mode]
+
+        self._add_folder(handle, self._loc(32100), 'home', icon='DefaultMusicTop100.png')
+        self._add_folder(handle, self._loc(32101), 'quick_picks', icon='DefaultFavourites.png')
+        self._add_folder(handle, self._loc(32102), 'listen_again', icon='DefaultMusicRecentlyPlayed.png')
+        if signed_in:
+            self._add_folder(handle, self._loc(32103), 'liked', icon='DefaultMusicSongs.png')
+            self._add_folder(handle, self._loc(32104), 'playlists', icon='DefaultPlaylist.png')
+            self._add_folder(handle, self._loc(32105), 'albums', icon='DefaultMusicAlbums.png')
+            self._add_folder(handle, self._loc(32106), 'artists', icon='DefaultMusicArtists.png')
+        self._add_folder(handle, self._loc(32107), 'charts', icon='DefaultMusicTop100.png')
+        self._add_folder(handle, self._loc(32131), 'new_releases', icon='DefaultMusicRecentlyAdded.png')
+        self._add_folder(handle, self._loc(32108), 'moods', icon='DefaultMusicGenres.png')
+        self._add_folder(handle, self._loc(32109), 'history', icon='DefaultMusicRecentlyPlayed.png')
+        self._add_folder(handle, self._loc(32110), 'favorites', icon='DefaultFavourites.png')
+        self._add_folder(handle, self._loc(32111), 'local_playlists', icon='DefaultPlaylist.png')
+        self._add_folder(handle, self._loc(32112), 'search', icon='DefaultAddonsSearch.png')
+        self._add_action(handle, '%s [%s]' % (self._loc(32122), mode_tag), 'toggle_mode', icon='DefaultMusicVideos.png')
+        self._add_folder(handle, self._loc(32114), 'cast', icon='DefaultNetwork.png')
+        if not signed_in:
+            self._add_action(handle, self._loc(32115), 'auth/start', icon='DefaultUser.png')
+        self.xbmcplugin.endOfDirectory(handle)
+
+    def _home(self, handle):
+        self._add_folder(handle, self._loc(32101), 'quick_picks', icon='DefaultFavourites.png')
+        self._add_folder(handle, self._loc(32102), 'listen_again', icon='DefaultMusicRecentlyPlayed.png')
+        self._add_folder(handle, self._loc(32107), 'charts', icon='DefaultMusicTop100.png')
+        self._add_folder(handle, self._loc(32131), 'new_releases', icon='DefaultMusicRecentlyAdded.png')
+        tracks = self.ctrl.get_quick_picks(limit=25)
+        self._add_tracks(handle, tracks, list_context='quick_picks')
+        self.xbmcplugin.endOfDirectory(handle)
+
+    def _resolve_video_id_for_mode(self, audio_vid, title, artist, mode):
+        """Return (play_vid, is_video) honoring Audio vs Music Video setting."""
+        if mode == 'audio_only':
+            return audio_vid, False
+        if mode == 'always_video':
+            cached = self.store.get_music_video_id(audio_vid)
+            if cached:
+                return cached, True
+            if title and artist:
+                try:
+                    mv = self.client.find_official_music_video(title, artist, audio_video_id=audio_vid)
+                    if mv:
+                        self.store.set_music_video_id(audio_vid, mv)
+                        return mv, True
+                except Exception as exc:
+                    self._log('Music video lookup failed: %s' % exc, self.xbmc.LOGWARNING)
+            return audio_vid, True
+        # video_when_available
+        cached = self.store.get_music_video_id(audio_vid)
+        if cached is not None:
+            return (cached, True) if cached else (audio_vid, False)
+        if title and artist:
+            try:
+                mv = self.client.find_official_music_video(title, artist, audio_video_id=audio_vid)
+                self.store.set_music_video_id(audio_vid, mv or '')
+                if mv:
+                    return mv, True
+            except Exception as exc:
+                self._log('Music video lookup failed: %s' % exc, self.xbmc.LOGWARNING)
+        return audio_vid, False
+
+    def _play(self, handle, params):
+        video_id = str(params.get('video_id') or '').strip()
+        if not valid_video_id(video_id):
+            self._notify('Invalid track ID')
+            self.xbmcplugin.setResolvedUrl(handle, False, self.xbmcgui.ListItem())
+            return
+
+        title = params.get('title') or video_id
+        artist = params.get('artist') or ''
+        album = params.get('album') or ''
+        thumb = params.get('thumb') or ('https://i.ytimg.com/vi/%s/hqdefault.jpg' % video_id)
+        duration = int(params['duration']) if str(params.get('duration') or '').isdigit() else 0
+        mode = normalize_playback_mode(params.get('mode') or self._get_setting('playback_mode', 'audio_only'))
+
+        resolved_vid, want_video = self._resolve_video_id_for_mode(video_id, title, artist, mode)
+        track = normalize_track({
+            'video_id': video_id,
+            'title': title,
+            'artist': artist,
+            'album': album,
+            'duration': duration,
+            'thumbnail': thumb,
+        })
+        track['resolved_video_id'] = resolved_vid
+
+        http_port = self._http_port()
+        stream_url = ''
+        li = None
+
+        if want_video:
+            try:
+                vinfo = self.client.resolve_video_playback(resolved_vid)
+                hdr = _hdr_enabled(self.addon, self.xbmc)
+                mpd_xml = dash.manifest(vinfo.get('adaptive_formats') or [], hdr=hdr)
+                if mpd_xml and self.home.getProperty('YTM4K.HttpPort'):
+                    name = self.manifests.write(resolved_vid, mpd_xml)
+                    if name:
+                        stream_url = 'http://127.0.0.1:%d/dash/%s' % (http_port, name)
+                        li = kodi_bridge.build_kodi_listitem(
+                            self.xbmcgui, track, url=stream_url, is_playable=True, is_video=True
+                        )
+                        li.setMimeType('application/dash+xml')
+                        li.setContentLookup(False)
+                        li.setProperty('inputstream', 'inputstream.adaptive')
+                        ua = (vinfo.get('headers') or {}).get('User-Agent')
+                        if ua:
+                            li.setProperty('inputstream.adaptive.stream_headers', urlencode({'User-Agent': ua}))
+                if li is None and vinfo.get('hls_url'):
+                    stream_url = vinfo['hls_url']
+                    li = kodi_bridge.build_kodi_listitem(
+                        self.xbmcgui, track, url=stream_url, is_playable=True, is_video=True
+                    )
+                    li.setMimeType('application/vnd.apple.mpegurl')
+                    li.setContentLookup(False)
+                    li.setProperty('inputstream', 'inputstream.adaptive')
+                if li is None and vinfo.get('progressive_url'):
+                    stream_url = vinfo['progressive_url']
+                    li = kodi_bridge.build_kodi_listitem(
+                        self.xbmcgui, track, url=stream_url, is_playable=True, is_video=True
+                    )
+            except Exception as exc:
+                self._log('Video resolve failed for %s (%s); falling back to audio' % (resolved_vid, exc), self.xbmc.LOGWARNING)
+                want_video = False
+
+        if li is None:
+            want_video = False
+            codec = self._get_setting('audio_codec', 'opus')
+            if self.home.getProperty('YTM4K.HttpPort'):
+                stream_url = 'http://127.0.0.1:%d/audio/%s' % (http_port, video_id)
+                li = kodi_bridge.build_kodi_listitem(self.xbmcgui, track, url=stream_url, is_playable=True)
+                li.setMimeType('audio/mp4' if codec == 'aac' else 'audio/webm')
+                li.setContentLookup(False)
+            else:
+                try:
+                    ainfo = self.client.resolve_audio_stream(video_id, preferred_codec=codec)
+                    ua = (ainfo.get('headers') or {}).get('User-Agent') or ''
+                    stream_url = ainfo['url'] + ('|' + urlencode({'User-Agent': ua}) if ua else '')
+                    li = kodi_bridge.build_kodi_listitem(self.xbmcgui, track, url=stream_url, is_playable=True)
+                    if ainfo.get('mime'):
+                        li.setMimeType(ainfo['mime'])
+                except Exception as exc:
+                    self._log('Audio resolve failed for %s: %s' % (video_id, exc), self.xbmc.LOGERROR)
+                    self._notify('Playback failed: %s' % exc)
+                    self.xbmcplugin.setResolvedUrl(handle, False, self.xbmcgui.ListItem())
+                    return
+
+        self.store.record_play(track, position=0.0, duration=duration, increment=True)
+        liked = self.store.is_favorite(video_id)
+        kodi_bridge.publish_now_playing_properties(
+            self.home, track, mode, liked=liked, stream_url=stream_url, is_video=want_video
+        )
+        self.xbmcplugin.setResolvedUrl(handle, True, li)
+
+    def _auth_start(self):
+        if not self.oauth.is_configured():
+            ip = discovery.get_local_ip()
+            pin = self.store.get_or_create_setup_pin()
+            setup_url = 'http://%s:%d/setup?pin=%s' % (ip, self._http_port(), pin)
+            _show_qr_dialog(
+                self.xbmcgui,
+                self.profile_dir,
+                'YTM4K Setup (Phone Onboarding)',
+                'Scan QR to enter Google Cloud TV OAuth Client ID & Secret and sign in:',
+                setup_url,
+                code_text='PIN: %s' % pin,
+            )
+            return
+
+        try:
+            flow = self.oauth.start_device_flow()
+        except Exception as exc:
+            self._notify('OAuth start failed: %s' % exc)
+            return
+
+        verify_url = flow.get('verification_url') or 'https://www.google.com/device'
+        user_code = flow.get('user_code') or ''
+        device_code = flow.get('device_code') or ''
+        interval = max(5, int(flow.get('interval') or 5))
+
+        progress = self.xbmcgui.DialogProgress()
+        progress.create(
+            'Sign in to YouTube Music',
+            '1. Open %s on your phone\n2. Enter code: [B]%s[/B]\nWaiting for Google approval...' % (verify_url, user_code),
+        )
+        deadline = time.time() + min(300, int(flow.get('expires_in') or 300))
+        signed_in = False
+        try:
+            while time.time() < deadline and not progress.iscanceled():
+                elapsed = int((deadline - time.time()) / 3)
+                progress.update(max(1, min(99, 100 - elapsed)))
+                for _ in range(interval):
+                    if progress.iscanceled():
+                        break
+                    self.xbmc.sleep(1000)
+                if progress.iscanceled():
+                    break
+                res = self.oauth.poll_device_token(device_code)
+                if res.get('status') == 'ok':
+                    signed_in = True
+                    break
+                if res.get('status') == 'slow_down':
+                    interval += 5
+        except Exception as exc:
+            self._notify('OAuth failed: %s' % exc)
+        finally:
+            progress.close()
+
+        if signed_in:
+            self.store.cache_delete('home:')
+            self._notify('Google TV OAuth signed in')
+            self.xbmc.executebuiltin('Container.Refresh')
+
+    def _cast_menu(self, handle):
+        ip = discovery.get_local_ip()
+        port = self._http_port()
+        self._add_action(
+            handle,
+            '%s (http://%s:%d/)' % (self._loc(32063), ip, port),
+            'cast/qr',
+            icon='DefaultNetwork.png',
+        )
+        self._add_action(handle, self._loc(32061), 'cast/link', icon='DefaultNetwork.png')
+        self._add_action(handle, 'Open Setup QR (http://%s:%d/setup)' % (ip, port), 'cast/setup_qr', icon='DefaultUser.png')
+        self.xbmcplugin.endOfDirectory(handle)
+
+    def _cast_link_code(self):
+        recv = lounge.LoungeReceiver(self.store, screen_name=self.ctrl.room_name())
+        try:
+            code = recv.get_pairing_code(force=True)
+        except Exception as exc:
+            self._notify('TV pairing code failed: %s' % exc)
+            return
+        _show_qr_dialog(
+            self.xbmcgui,
+            self.profile_dir,
+            'Link with TV Code',
+            'In YouTube phone app: Settings -> Watch on TV -> Link with TV code',
+            'https://www.youtube.com/pair',
+            code_text=code,
+        )
+
+    def dispatch(self, url, handle, query_string=''):
+        segments, params = routes.parse_route(url, query_string)
+        first = segments[0] if segments else ''
+        second = segments[1] if len(segments) > 1 else ''
+
+        if not first:
+            self._root(handle)
+            return
+
+        if first == 'home':
+            self._home(handle)
+            return
+
+        if first == 'quick_picks':
+            self._add_tracks(handle, self.ctrl.get_quick_picks(limit=40), list_context='quick_picks')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'listen_again':
+            self._add_tracks(handle, self.store.get_listen_again(limit=50), list_context='listen_again')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'liked':
+            tracks = self.client.get_liked_songs(limit=200) if self.oauth.is_signed_in() else []
+            self._add_tracks(handle, tracks, list_context='liked')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'playlists':
+            pls = []
+            if self.oauth.is_signed_in():
+                try:
+                    pls.extend(self.client.get_library_playlists(limit=100))
+                except Exception as exc:
+                    self._log('Library playlists error: %s' % exc, self.xbmc.LOGWARNING)
+            pls.extend(self.store.list_local_playlists())
+            for pl in pls:
+                self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'local_playlists':
+            self._add_action(handle, '+ Create Local Playlist', 'manage', op='create_playlist', icon='DefaultAddSource.png')
+            for pl in self.store.list_local_playlists():
+                self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'albums':
+            albums = self.client.get_library_albums(limit=100) if self.oauth.is_signed_in() else []
+            for alb in albums:
+                self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'artists':
+            artists = self.client.get_library_artists(limit=100) if self.oauth.is_signed_in() else []
+            for art in artists:
+                self._add_folder(handle, art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'charts':
+            data = self.ctrl.get_charts() or {}
+            self._add_tracks(handle, data.get('songs') or data.get('videos') or [], list_context='charts')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'new_releases':
+            data = self.ctrl.get_explore() or {}
+            for alb in data.get('new_releases') or []:
+                self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'moods':
+            data = self.ctrl.get_explore() or {}
+            for mood in data.get('moods') or []:
+                if mood.get('params'):
+                    self._add_folder(handle, mood['title'], 'mood_playlists', params=mood['params'], icon='DefaultMusicGenres.png')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'mood_playlists':
+            pls = self.client.get_mood_playlists(params.get('params', ''))
+            for pl in pls:
+                self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'history':
+            self._add_tracks(handle, self.store.get_history(limit=200), list_context='history')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'favorites':
+            self._add_tracks(handle, self.store.get_favorites(limit=500), list_context='favorites')
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'playlist' and second:
+            data = self.ctrl.get_playlist(second)
+            self._add_tracks(handle, data.get('tracks') or [], list_context='pl:' + second)
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'album' and second:
+            data = self.ctrl.get_album(second)
+            self._add_tracks(handle, data.get('tracks') or [], list_context='alb:' + second)
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'artist' and second:
+            data = self.ctrl.get_artist(second)
+            self._add_folder(handle, self._loc(32116), 'artist_all/' + second, icon='DefaultMusicSongs.png')
+            self._add_tracks(handle, data.get('top_songs') or [], list_context='arttop:' + second)
+            for alb in (data.get('albums') or []) + (data.get('singles') or []):
+                self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'artist_all' and second:
+            key = 'artist_all:' + second
+            tracks = self.store.cache_get(key)
+            if tracks is None:
+                tracks = self.client.get_artist_all_tracks(second)
+                if tracks:
+                    self.store.cache_set(key, tracks, ttl=86400)
+            self._add_tracks(handle, tracks or [], list_context='artall:' + second)
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'radio' and second:
+            tracks = self.client.get_radio(second, limit=30)
+            self._add_tracks(handle, tracks, list_context='radio:' + second)
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'search':
+            query = params.get('q') or ''
+            filt = params.get('filter') or None
+            if not query and second == 'new':
+                kb = self.xbmc.Keyboard('', self._loc(32112))
+                kb.doModal()
+                if not kb.isConfirmed():
+                    self.xbmcplugin.endOfDirectory(handle, succeeded=False)
+                    return
+                query = kb.getText().strip()
+            if not query:
+                self._add_folder(handle, self._loc(32113), 'search/new', icon='DefaultAddonsSearch.png')
+                for past in self.store.get_searches(limit=25):
+                    self._add_folder(handle, past, 'search', q=past, icon='DefaultAddonsSearch.png')
+                self.xbmcplugin.endOfDirectory(handle)
+                return
+            res = self.ctrl.search(query, filter_type=filt)
+            self._add_tracks(handle, (res.get('tracks') or []) + (res.get('videos') or []), list_context='search:' + query[:32])
+            for alb in res.get('albums') or []:
+                self._add_folder(handle, '[Album] ' + alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
+            for art in res.get('artists') or []:
+                self._add_folder(handle, '[Artist] ' + art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
+            for pl in res.get('playlists') or []:
+                self._add_folder(handle, '[Playlist] ' + pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
+            self.xbmcplugin.endOfDirectory(handle)
+            return
+
+        if first == 'play':
+            self._play(handle, params)
+            return
+
+        if first == 'play_queue':
+            ctx_key = params.get('ctx') or ''
+            idx = int(params.get('index') or 0) if str(params.get('index') or '').isdigit() else 0
+            tracks = self.store.cache_get(ctx_key) or []
+            if tracks:
+                kodi_bridge.play_tracks_fast(
+                    self.xbmc, self.xbmcgui, tracks, start_index=idx,
+                    playback_mode=self.ctrl.playback_mode(),
+                )
+            return
+
+        if first == 'play_single':
+            vid = params.get('video_id') or ''
+            if valid_video_id(vid):
+                track = normalize_track({
+                    'video_id': vid,
+                    'title': params.get('title') or vid,
+                    'artist': params.get('artist') or '',
+                    'album': params.get('album') or '',
+                    'duration': params.get('duration') or 0,
+                    'thumbnail': params.get('thumb') or '',
+                })
+                kodi_bridge.play_tracks_fast(
+                    self.xbmc, self.xbmcgui, [track], start_index=0,
+                    playback_mode=self.ctrl.playback_mode(),
+                    mode_override=params.get('mode') or '',
+                )
+            return
+
+        if first == 'queue_op':
+            try:
+                track = json.loads(params.get('track') or '{}')
+            except ValueError:
+                track = {}
+            added = kodi_bridge.queue_tracks(
+                self.xbmc, self.xbmcgui, [track],
+                play_next=(params.get('op') == 'next'),
+                playback_mode=self.ctrl.playback_mode(),
+            )
+            if added:
+                self._notify('Queued next' if params.get('op') == 'next' else 'Added to queue')
+            return
+
+        if first == 'toggle_mode':
+            res = self.ctrl.toggle_playback_mode(reopen=True)
+            self._notify('Playback mode: %s' % res['playback_mode'])
+            self.xbmc.executebuiltin('Container.Refresh')
+            return
+
+        if first == 'rate':
+            vid = params.get('video_id') or ''
+            rating = params.get('rating') or 'LIKE'
+            if valid_video_id(vid) and self.oauth.is_signed_in():
+                ok = self.client.rate_song(vid, rating)
+                self._notify('Liked on YouTube Music' if ok else 'Could not update like')
+            return
+
+        if first == 'lyrics':
+            res = lyrics_mod.fetch_lyrics(
+                params.get('title') or '',
+                params.get('artist') or '',
+                album=params.get('album') or '',
+                duration=int(params['duration']) if str(params.get('duration') or '').isdigit() else 0,
+                store=self.store,
+            )
+            body = res.get('plain') or res.get('synced') or 'No lyrics found.'
+            self.xbmcgui.Dialog().textviewer(
+                '%s — %s' % (params.get('title') or 'Lyrics', params.get('artist') or ''),
+                body,
+            )
+            return
+
+        if first == 'manage':
+            op = params.get('op') or ''
+            lst = params.get('list') or ''
+            if op == 'clear':
+                if lst == 'history':
+                    self.store.clear_history()
+                    self._notify('Listen history cleared')
+                elif lst == 'searches':
+                    self.store.clear_searches()
+                    self._notify('Search history cleared')
+                elif lst == 'cache':
+                    self.store.cache_delete()
+                    self._notify('Cache cleared')
+            elif op == 'add' and lst == 'favorites':
+                try:
+                    self.store.add_favorite(json.loads(params.get('item') or '{}'))
+                    self._notify('Added to Favorites')
+                except ValueError:
+                    pass
+            elif op == 'remove' and lst == 'favorites':
+                self.store.remove_favorite(params.get('id') or '')
+                self._notify('Removed from Favorites')
+            elif op == 'create_playlist':
+                kb = self.xbmc.Keyboard('', 'New Local Playlist')
+                kb.doModal()
+                if kb.isConfirmed() and kb.getText().strip():
+                    self.store.create_local_playlist(kb.getText().strip())
+                    self._notify('Playlist created')
+            self.xbmc.executebuiltin('Container.Refresh')
+            return
+
+        if first == 'auth':
+            if second == 'start':
+                self._auth_start()
+            elif second == 'logout':
+                self.ctrl.sign_out_oauth()
+                self._notify('Signed out of Google TV OAuth')
+                self.xbmc.executebuiltin('Container.Refresh')
+            return
+
+        if first == 'cast':
+            ip = discovery.get_local_ip()
+            port = self._http_port()
+            if not second:
+                self._cast_menu(handle)
+            elif second == 'qr':
+                _show_qr_dialog(
+                    self.xbmcgui, self.profile_dir,
+                    'YTM4K Web-Cast Remote',
+                    'Scan QR on your phone to browse, queue, cast, and switch rooms:',
+                    'http://%s:%d/' % (ip, port),
+                )
+            elif second == 'setup_qr':
+                pin = self.store.get_or_create_setup_pin()
+                _show_qr_dialog(
+                    self.xbmcgui, self.profile_dir,
+                    'YTM4K Setup Page',
+                    'Scan QR on your phone to configure OAuth and playback settings:',
+                    'http://%s:%d/setup?pin=%s' % (ip, port, pin),
+                    code_text='PIN: %s' % pin,
+                )
+            elif second == 'link':
+                self._cast_link_code()
+            return
+
+        self._root(handle)
+
+
+def main():
+    url = sys.argv[0] if len(sys.argv) > 0 else routes.PLUGIN_BASE
+    handle = int(sys.argv[1]) if len(sys.argv) > 1 and str(sys.argv[1]).lstrip('-').isdigit() else -1
+    qs = sys.argv[2] if len(sys.argv) > 2 else ''
+    YTMPlugin().dispatch(url, handle, qs)
+
+
+if __name__ == '__main__':
+    main()

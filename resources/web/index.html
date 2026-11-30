@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d0e12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>YTM4K Web-Cast</title>
+<style>
+  :root {
+    --bg: #0d0e12;
+    --panel: #161820;
+    --panel2: #1f222d;
+    --border: #2b2f3d;
+    --text: #f2f4f8;
+    --muted: #98a0b3;
+    --accent: #e61a2a;
+    --accent2: #ff3b4a;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { padding-bottom: 148px; }
+  a { color: #ff6b76; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; }
+  button:hover { border-color: #464d63; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent2); }
+  button.ghost { background: transparent; border-color: transparent; }
+  button.pill { border-radius: 999px; padding: 5px 12px; font-size: 12px; }
+  button.pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  input[type="text"], input[type="password"], select {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; color: var(--text);
+  }
+  header {
+    position: sticky; top: 0; z-index: 20; background: rgba(13,14,18,.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border); padding: 10px 14px;
+  }
+  .top-row { display: flex; align-items: center; gap: 10px; justify-content: space-between; flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .room-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .tabs { display: flex; gap: 6px; margin-top: 10px; overflow-x: auto; padding-bottom: 2px; }
+  main { max-width: 960px; margin: 0 auto; padding: 14px; }
+  .section-title { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 8px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: 8px; }
+  .row:hover { background: var(--panel2); }
+  .thumb { width: 46px; height: 46px; border-radius: 6px; object-fit: cover; background: #222; flex-shrink: 0; }
+  .meta { flex: 1; min-width: 0; }
+  .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .actions { display: flex; gap: 4px; flex-shrink: 0; }
+  .actions button { padding: 5px 8px; font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .tile { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 8px; cursor: pointer; }
+  .tile:hover { border-color: var(--accent); }
+  .tile img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 6px; background: #222; }
+  .tile .title { margin-top: 6px; font-size: 13px; }
+  .inline-form { display: flex; gap: 8px; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; background: var(--panel2); color: var(--muted); border: 1px solid var(--border); }
+  .badge.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+  .badge.warn { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .now-bar {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    background: rgba(22,24,32,.97); backdrop-filter: blur(12px);
+    border-top: 1px solid var(--border); padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  }
+  .now-inner { max-width: 960px; margin: 0 auto; }
+  .now-top { display: flex; align-items: center; gap: 10px; }
+  .controls { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .scrub { flex: 1; min-width: 140px; accent-color: var(--accent); }
+  .vol { width: 90px; accent-color: var(--accent); }
+  .lyrics-box { white-space: pre-wrap; line-height: 1.7; font-size: 15px; max-height: 60vh; overflow-y: auto; }
+  .lrc-line { padding: 3px 6px; border-radius: 6px; color: var(--muted); }
+  .lrc-line.active { color: #fff; background: rgba(230,26,42,.22); font-weight: 600; }
+  .code-big { font: 700 24px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .12em; padding: 10px 14px; background: var(--bg); border: 1px solid var(--border); border-radius: 10px; display: inline-block; margin: 8px 0; }
+  .toast { position: fixed; top: 64px; right: 14px; z-index: 50; background: #222634; border: 1px solid var(--border); padding: 8px 12px; border-radius: 8px; display: none; }
+  .hidden { display: none !important; }
+  .kv-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; margin: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="top-row">
+    <div class="brand"><span class="dot"></span> YTM4K <span id="roomTitle" class="badge">Kodi</span> <span id="authBadge" class="badge">Signed out</span></div>
+    <div class="room-bar" id="roomBar"></div>
+  </div>
+  <div class="tabs" id="tabs">
+    <button class="pill active" data-tab="home">Home</button>
+    <button class="pill" data-tab="search">Search</button>
+    <button class="pill" data-tab="library">Library</button>
+    <button class="pill" data-tab="queue">Queue</button>
+    <button class="pill" data-tab="lyrics">Lyrics</button>
+    <button class="pill" data-tab="setup">Setup &amp; Cast</button>
+  </div>
+</header>
+
+<div id="toast" class="toast"></div>
+
+<main>
+  <section id="tab-home">
+    <div class="card">
+      <div class="inline-form">
+        <input id="castUrlInput" type="text" placeholder="Paste YouTube or YouTube Music URL to cast...">
+        <button class="primary" id="castUrlBtn">Cast</button>
+      </div>
+    </div>
+    <div id="homeContent">Loading...</div>
+  </section>
+
+  <section id="tab-search" class="hidden">
+    <div class="card">
+      <div class="inline-form">
+        <input id="searchInput" type="text" placeholder="Search songs, artists, albums, playlists...">
+        <select id="searchFilter" style="width:auto">
+          <option value="">All</option>
+          <option value="songs">Songs</option>
+          <option value="videos">Videos</option>
+          <option value="albums">Albums</option>
+          <option value="artists">Artists</option>
+          <option value="playlists">Playlists</option>
+        </select>
+        <button class="primary" id="searchBtn">Search</button>
+      </div>
+    </div>
+    <div id="searchResults"></div>
+  </section>
+
+  <section id="tab-library" class="hidden">
+    <div id="libraryContent">Loading...</div>
+  </section>
+
+  <section id="tab-queue" class="hidden">
+    <div class="kv-row">
+      <div class="section-title" style="margin:0">Live Kodi Queue</div>
+      <button id="clearQueueBtn">Clear Queue</button>
+    </div>
+    <div id="queueContent">Empty</div>
+  </section>
+
+  <section id="tab-lyrics" class="hidden">
+    <div class="card">
+      <div class="kv-row">
+        <strong id="lyricsHeader">Now Playing Lyrics</strong>
+        <button id="refreshLyricsBtn">Refresh</button>
+      </div>
+      <div id="lyricsBody" class="lyrics-box">Start playback to load synced lyrics.</div>
+    </div>
+  </section>
+
+  <section id="tab-setup" class="hidden">
+    <div class="card">
+      <h3 style="margin-top:0">Setup PIN (from TV QR Code)</h3>
+      <div class="kv-row">
+        <label for="setupPinInput">PIN (auto-filled when opened from TV Setup QR)</label>
+        <input id="setupPinInput" type="password" placeholder="Setup PIN" style="width:220px">
+      </div>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">1. Playback &amp; Room Settings</h3>
+      <div class="kv-row">
+        <label for="setupRoomName">Room / Device Name</label>
+        <input id="setupRoomName" type="text" style="width:220px">
+      </div>
+      <div class="kv-row">
+        <label for="setupMode">Playback Mode</label>
+        <select id="setupMode" style="width:220px">
+          <option value="audio_only">Audio only (PAPlayer)</option>
+          <option value="video_when_available">Music video when available</option>
+          <option value="always_video">Always video</option>
+        </select>
+      </div>
+      <button class="primary" id="saveSettingsBtn">Save Settings</button>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">2. Google TV OAuth (Liked Songs, Playlists, Library)</h3>
+      <p class="sub">Works signed out without OAuth. Add a Google Cloud "TVs and Limited Input devices" OAuth client (YouTube Data API v3 enabled) to connect your personal library from your phone.</p>
+      <div id="oauthStatus" class="sub" style="margin-bottom:8px"></div>
+      <div style="display:grid;gap:8px;max-width:460px">
+        <input id="oauthClientId" type="text" placeholder="Google OAuth Client ID">
+        <input id="oauthClientSecret" type="password" placeholder="Google OAuth Client Secret">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="saveOauthBtn">Save Client ID &amp; Secret</button>
+          <button class="primary" id="startOauthBtn">Sign In with Google</button>
+          <button id="logoutOauthBtn">Sign Out</button>
+        </div>
+      </div>
+      <div id="oauthFlowBox" class="hidden" style="margin-top:12px">
+        <div>1. Open <a id="oauthVerifyLink" href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a></div>
+        <div>2. Enter code:</div>
+        <div id="oauthUserCode" class="code-big"></div>
+        <div id="oauthPollState" class="sub">Waiting for approval...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0">3. Official YouTube App Pairing ("Link with TV code")</h3>
+      <p class="sub">In the official YouTube phone app: Settings &rarr; Watch on TV &rarr; Link with TV code.</p>
+      <button id="getLoungeCodeBtn">Generate 12-Digit TV Code</button>
+      <div id="loungeCodeOut"></div>
+    </div>
+  </section>
+
+  <section id="tab-detail" class="hidden">
+    <button id="detailBackBtn" style="margin-bottom:10px">&larr; Back</button>
+    <div id="detailContent"></div>
+  </section>
+</main>
+
+<div class="now-bar">
+  <div class="now-inner">
+    <div class="now-top">
+      <img id="npThumb" class="thumb" alt="">
+      <div class="meta">
+        <div id="npTitle" class="title">Not playing</div>
+        <div id="npSub" class="sub">Select a track or cast a URL</div>
+      </div>
+      <div class="actions">
+        <button id="btnLike" title="Favorite / Like">&hearts;</button>
+        <button id="btnMode" title="Toggle Audio / Music Video">Audio</button>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnPrev">&laquo;</button>
+      <button id="btnPlayPause" class="primary">Play</button>
+      <button id="btnNext">&raquo;</button>
+      <span id="npTime" class="sub">0:00 / 0:00</span>
+      <input id="scrub" class="scrub" type="range" min="0" max="100" value="0">
+      <span class="sub">Vol</span>
+      <input id="vol" class="vol" type="range" min="0" max="100" value="80">
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  let currentTab = location.pathname === '/setup' ? 'setup' : 'home';
+  let prevTab = 'home';
+  let lastStatus = {};
+  let lrcLines = [];
+  let lyricsTrackId = '';
+  let pollTimer = null;
+
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.style.display = 'block';
+    clearTimeout(el._t);
+    el._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  }
+
+  function fmtTime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(sec / 60), s = sec % 60;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  const urlPin = new URLSearchParams(location.search).get('pin');
+  if (urlPin) {
+    sessionStorage.setItem('ytm4k_pin', urlPin);
+    try { history.replaceState(null, '', location.pathname); } catch (_) {}
+  }
+  function getSetupPin() {
+    const inp = $('setupPinInput');
+    return (inp && inp.value.trim()) || sessionStorage.getItem('ytm4k_pin') || '';
+  }
+
+  function postJson(path, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (path.startsWith('/api/setup/')) {
+      const pin = getSetupPin();
+      if (pin) headers['X-YTM4K-Pin'] = pin;
+    }
+    return api(path, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body || {})
+    });
+  }
+
+  function switchTab(name) {
+    if (name !== 'detail') prevTab = name;
+    currentTab = name;
+    document.querySelectorAll('main > section').forEach(s => s.classList.add('hidden'));
+    const target = $('tab-' + name);
+    if (target) target.classList.remove('hidden');
+    document.querySelectorAll('#tabs button').forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === name);
+    });
+    if (name === 'home') loadHome();
+    if (name === 'library') loadLibrary();
+    if (name === 'queue') loadQueue();
+    if (name === 'lyrics') loadLyrics(true);
+    if (name === 'setup') loadSetup();
+  }
+
+  function makeTrackRow(t, extraActions) {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const img = document.createElement('img');
+    img.className = 'thumb';
+    img.src = t.thumbnail || '';
+    img.loading = 'lazy';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = t.title || 'Unknown';
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = [t.artist, t.album, t.duration ? fmtTime(t.duration) : ''].filter(Boolean).join(' • ');
+    meta.append(title, sub);
+    const acts = document.createElement('div');
+    acts.className = 'actions';
+    const bPlay = document.createElement('button');
+    bPlay.className = 'primary';
+    bPlay.textContent = 'Play';
+    bPlay.onclick = () => postJson('/api/play', { track: t }).then(() => toast('Playing ' + t.title)).catch(e => toast(e.message));
+    const bNext = document.createElement('button');
+    bNext.textContent = 'Next';
+    bNext.onclick = () => postJson('/api/queue/next', { track: t }).then(() => toast('Queued next')).catch(e => toast(e.message));
+    const bQ = document.createElement('button');
+    bQ.textContent = '+Q';
+    bQ.onclick = () => postJson('/api/queue/add', { track: t }).then(() => toast('Added to queue')).catch(e => toast(e.message));
+    acts.append(bPlay, bNext, bQ);
+    if (extraActions) extraActions(acts);
+    row.append(img, meta, acts);
+    return row;
+  }
+
+  function makeCollectionGrid(items, kind) {
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+    (items || []).forEach(c => {
+      const tile = document.createElement('div');
+      tile.className = 'tile';
+      const img = document.createElement('img');
+      img.src = c.thumbnail || '';
+      img.loading = 'lazy';
+      const title = document.createElement('div');
+      title.className = 'title';
+      title.textContent = c.title || c.id;
+      const sub = document.createElement('div');
+      sub.className = 'sub';
+      sub.textContent = c.subtitle || '';
+      tile.append(img, title, sub);
+      tile.onclick = () => openDetail(kind, c.id, c.title);
+      grid.append(tile);
+    });
+    return grid;
+  }
+
+  async function openDetail(kind, id, fallbackTitle) {
+    switchTab('detail');
+    const box = $('detailContent');
+    box.textContent = 'Loading...';
+    try {
+      const data = await api('/api/' + kind + '?id=' + encodeURIComponent(id));
+      box.textContent = '';
+      const head = document.createElement('div');
+      head.className = 'kv-row';
+      const h = document.createElement('h3');
+      h.style.margin = '0';
+      h.textContent = (data[kind] && data[kind].title) || fallbackTitle || id;
+      head.append(h);
+      const tracks = data.tracks || data.top_songs || [];
+      if (tracks.length) {
+        const playAll = document.createElement('button');
+        playAll.className = 'primary';
+        playAll.textContent = 'Play All (' + tracks.length + ')';
+        playAll.onclick = () => postJson('/api/play', { tracks }).then(() => toast('Playing ' + tracks.length + ' tracks')).catch(e => toast(e.message));
+        head.append(playAll);
+      }
+      box.append(head);
+      tracks.forEach(t => box.append(makeTrackRow(t)));
+      if (data.albums && data.albums.length) {
+        const s = document.createElement('div'); s.className = 'section-title'; s.textContent = 'Albums';
+        box.append(s, makeCollectionGrid(data.albums, 'album'));
+      }
+    } catch (e) {
+      box.textContent = 'Error: ' + e.message;
+    }
+  }
+
+  async function loadHome() {
+    const box = $('homeContent');
+    try {
+      const data = await api('/api/home');
+      box.textContent = '';
+      const sections = [
+        ['Quick Picks (Personalized Radio)', data.quick_picks],
+        ['Listen Again', data.listen_again],
+        ['Charts', data.charts]
+      ];
+      sections.forEach(([label, list]) => {
+        if (!list || !list.length) return;
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = label;
+        const card = document.createElement('div'); card.className = 'card';
+        list.slice(0, 15).forEach(t => card.append(makeTrackRow(t)));
+        box.append(h, card);
+      });
+      if (!box.childElementCount) box.textContent = 'Play or search tracks to populate Quick Picks and Listen Again.';
+    } catch (e) {
+      box.textContent = 'Failed to load Home: ' + e.message;
+    }
+  }
+
+  async function doSearch() {
+    const q = $('searchInput').value.trim();
+    if (!q) return;
+    const f = $('searchFilter').value;
+    const box = $('searchResults');
+    box.textContent = 'Searching...';
+    try {
+      const data = await api('/api/search?q=' + encodeURIComponent(q) + (f ? '&filter=' + encodeURIComponent(f) : ''));
+      box.textContent = '';
+      if (data.tracks && data.tracks.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Songs';
+        const c = document.createElement('div'); c.className = 'card';
+        data.tracks.forEach(t => c.append(makeTrackRow(t)));
+        box.append(h, c);
+      }
+      if (data.videos && data.videos.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Videos';
+        const c = document.createElement('div'); c.className = 'card';
+        data.videos.forEach(t => c.append(makeTrackRow(t)));
+        box.append(h, c);
+      }
+      if (data.albums && data.albums.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Albums';
+        box.append(h, makeCollectionGrid(data.albums, 'album'));
+      }
+      if (data.artists && data.artists.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Artists';
+        box.append(h, makeCollectionGrid(data.artists, 'artist'));
+      }
+      if (data.playlists && data.playlists.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Playlists';
+        box.append(h, makeCollectionGrid(data.playlists, 'playlist'));
+      }
+      if (!box.childElementCount) box.textContent = 'No results.';
+    } catch (e) {
+      box.textContent = 'Search error: ' + e.message;
+    }
+  }
+
+  async function loadLibrary() {
+    const box = $('libraryContent');
+    try {
+      const data = await api('/api/library');
+      box.textContent = '';
+      if (data.liked_songs && data.liked_songs.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Liked Songs (YouTube Music)';
+        const c = document.createElement('div'); c.className = 'card';
+        data.liked_songs.slice(0, 30).forEach(t => c.append(makeTrackRow(t)));
+        box.append(h, c);
+      }
+      if (data.playlists && data.playlists.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Playlists';
+        box.append(h, makeCollectionGrid(data.playlists, 'playlist'));
+      }
+      if (data.albums && data.albums.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Library Albums';
+        box.append(h, makeCollectionGrid(data.albums, 'album'));
+      }
+      if (data.favorites && data.favorites.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Local Favorites';
+        const c = document.createElement('div'); c.className = 'card';
+        data.favorites.slice(0, 30).forEach(t => c.append(makeTrackRow(t)));
+        box.append(h, c);
+      }
+      if (data.history && data.history.length) {
+        const h = document.createElement('div'); h.className = 'section-title'; h.textContent = 'Recent History';
+        const c = document.createElement('div'); c.className = 'card';
+        data.history.slice(0, 25).forEach(t => c.append(makeTrackRow(t)));
+        box.append(h, c);
+      }
+      if (!box.childElementCount) box.textContent = 'Library is empty. Sign in on Setup or play/favorite tracks.';
+    } catch (e) {
+      box.textContent = 'Library error: ' + e.message;
+    }
+  }
+
+  async function loadQueue() {
+    const box = $('queueContent');
+    try {
+      const data = await api('/api/queue');
+      box.textContent = '';
+      if (!data.items || !data.items.length) {
+        box.textContent = 'Queue is empty.';
+        return;
+      }
+      const card = document.createElement('div'); card.className = 'card';
+      data.items.forEach((item, idx) => {
+        const row = makeTrackRow(item, (acts) => {
+          const rm = document.createElement('button');
+          rm.textContent = 'X';
+          rm.onclick = () => postJson('/api/queue/remove', { index: idx }).then(loadQueue).catch(e => toast(e.message));
+          acts.append(rm);
+        });
+        card.append(row);
+      });
+      box.append(card);
+    } catch (e) {
+      box.textContent = 'Queue error: ' + e.message;
+    }
+  }
+
+  function parseLrc(lrc) {
+    const out = [];
+    (lrc || '').split('\n').forEach(line => {
+      const m = line.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+      if (m) out.push([parseInt(m[1], 10) * 60 + parseFloat(m[2]), m[3]]);
+    });
+    return out;
+  }
+
+  async function loadLyrics(force) {
+    const vid = lastStatus.video_id || '';
+    if (!vid) return;
+    if (!force && vid === lyricsTrackId) return;
+    lyricsTrackId = vid;
+    $('lyricsHeader').textContent = (lastStatus.title || 'Track') + (lastStatus.artist ? ' — ' + lastStatus.artist : '');
+    const body = $('lyricsBody');
+    body.textContent = 'Loading lyrics...';
+    try {
+      const q = new URLSearchParams({
+        title: lastStatus.title || '',
+        artist: lastStatus.artist || '',
+        album: lastStatus.album || '',
+        duration: String(Math.round(lastStatus.duration || 0))
+      });
+      const data = await api('/api/lyrics?' + q.toString());
+      lrcLines = parseLrc(data.synced);
+      body.textContent = '';
+      if (lrcLines.length) {
+        lrcLines.forEach((entry, i) => {
+          const div = document.createElement('div');
+          div.className = 'lrc-line';
+          div.dataset.idx = String(i);
+          div.textContent = entry[1] || '♪';
+          body.append(div);
+        });
+      } else if (data.plain) {
+        body.textContent = data.plain;
+      } else {
+        body.textContent = 'No lyrics found for this track.';
+      }
+    } catch (e) {
+      body.textContent = 'Lyrics error: ' + e.message;
+    }
+  }
+
+  function highlightLyrics(pos) {
+    if (!lrcLines.length || currentTab !== 'lyrics') return;
+    let active = -1;
+    for (let i = 0; i < lrcLines.length; i++) {
+      if (pos >= lrcLines[i][0]) active = i;
+      else break;
+    }
+    document.querySelectorAll('#lyricsBody .lrc-line').forEach((el, i) => {
+      el.classList.toggle('active', i === active);
+    });
+  }
+
+  async function loadRooms() {
+    try {
+      const data = await api('/api/rooms');
+      const bar = $('roomBar');
+      bar.textContent = '';
+      (data.rooms || []).forEach(r => {
+        const btn = document.createElement('button');
+        btn.className = 'pill' + (r.is_self ? ' active' : '');
+        btn.textContent = r.name;
+        btn.title = r.now_playing ? (r.name + ': ' + r.now_playing) : r.url;
+        if (!r.is_self) btn.onclick = () => { location.href = r.url; };
+        bar.append(btn);
+      });
+    } catch (_) {}
+  }
+
+  async function loadSetup() {
+    try {
+      const st = await api('/api/setup/status');
+      const storedPin = sessionStorage.getItem('ytm4k_pin') || '';
+      if (storedPin && !$('setupPinInput').value) $('setupPinInput').value = storedPin;
+      $('setupRoomName').value = st.room_name || '';
+      $('setupMode').value = st.playback_mode || 'audio_only';
+      $('oauthStatus').textContent = st.signed_in
+        ? 'Connected via Google TV OAuth.'
+        : (st.oauth_configured ? 'Client ID saved. Click Sign In with Google.' : 'Not configured (running in signed-out mode).');
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function applyStatus(st) {
+    lastStatus = st || {};
+    $('roomTitle').textContent = st.room_name || 'Kodi';
+    const ab = $('authBadge');
+    ab.textContent = st.signed_in ? 'OAuth Connected' : 'Signed Out';
+    ab.className = 'badge ' + (st.signed_in ? 'ok' : '');
+
+    $('npTitle').textContent = st.title || 'Not playing';
+    $('npSub').textContent = st.artist ? (st.artist + (st.album ? ' • ' + st.album : '')) : 'Select a track or cast a URL';
+    if (st.thumbnail) $('npThumb').src = st.thumbnail;
+    $('btnPlayPause').textContent = (st.playing && !st.paused) ? 'Pause' : 'Play';
+    const modeLabel = { audio_only: 'Audio', video_when_available: 'Video (Auto)', always_video: 'Video' }[st.playback_mode] || 'Audio';
+    $('btnMode').textContent = modeLabel;
+    $('btnLike').style.color = st.liked ? '#ff3b4a' : '';
+
+    const pos = st.position || 0, dur = st.duration || 0;
+    $('npTime').textContent = fmtTime(pos) + ' / ' + fmtTime(dur);
+    if (!$('scrub')._dragging) {
+      $('scrub').max = Math.max(1, Math.round(dur));
+      $('scrub').value = Math.round(pos);
+    }
+    if (typeof st.volume === 'number' && !$('vol')._dragging) {
+      $('vol').value = Math.round(st.volume);
+    }
+    if (st.video_id && st.video_id !== lyricsTrackId && currentTab === 'lyrics') {
+      loadLyrics(false);
+    }
+    highlightLyrics(pos);
+  }
+
+  // Event bindings
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+  $('detailBackBtn').onclick = () => switchTab(prevTab);
+  $('searchBtn').onclick = doSearch;
+  $('searchInput').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+  $('castUrlBtn').onclick = () => {
+    const url = $('castUrlInput').value.trim();
+    if (!url) return;
+    postJson('/api/cast_url', { url }).then(() => { $('castUrlInput').value = ''; toast('Casting to Kodi'); }).catch(e => toast(e.message));
+  };
+  $('clearQueueBtn').onclick = () => postJson('/api/queue/clear', {}).then(loadQueue).catch(e => toast(e.message));
+  $('refreshLyricsBtn').onclick = () => loadLyrics(true);
+
+  $('btnPlayPause').onclick = () => postJson('/api/transport', { action: 'play_pause' }).catch(e => toast(e.message));
+  $('btnPrev').onclick = () => postJson('/api/transport', { action: 'previous' }).catch(e => toast(e.message));
+  $('btnNext').onclick = () => postJson('/api/transport', { action: 'next' }).catch(e => toast(e.message));
+  $('btnMode').onclick = () => postJson('/api/mode', { mode: 'toggle', reopen: true }).then(r => toast('Mode: ' + r.playback_mode)).catch(e => toast(e.message));
+  $('btnLike').onclick = () => postJson('/api/like', { video_id: lastStatus.video_id }).then(r => toast(r.liked ? 'Liked' : 'Removed like')).catch(e => toast(e.message));
+
+  $('scrub').oninput = () => { $('scrub')._dragging = true; };
+  $('scrub').onchange = () => {
+    $('scrub')._dragging = false;
+    postJson('/api/transport', { action: 'seek', seconds: Number($('scrub').value) }).catch(e => toast(e.message));
+  };
+  $('vol').oninput = () => { $('vol')._dragging = true; };
+  $('vol').onchange = () => {
+    $('vol')._dragging = false;
+    postJson('/api/transport', { action: 'volume', level: Number($('vol').value) }).catch(e => toast(e.message));
+  };
+
+  $('saveSettingsBtn').onclick = () => {
+    postJson('/api/setup/settings', {
+      room_name: $('setupRoomName').value.trim(),
+      playback_mode: $('setupMode').value
+    }).then(() => { toast('Settings saved'); loadRooms(); }).catch(e => toast(e.message));
+  };
+  $('saveOauthBtn').onclick = () => {
+    postJson('/api/setup/oauth/save', {
+      client_id: $('oauthClientId').value.trim(),
+      client_secret: $('oauthClientSecret').value.trim()
+    }).then(() => { $('oauthClientSecret').value = ''; toast('OAuth client saved'); loadSetup(); }).catch(e => toast(e.message));
+  };
+  $('startOauthBtn').onclick = async () => {
+    try {
+      const flow = await postJson('/api/setup/oauth/start', {});
+      $('oauthFlowBox').classList.remove('hidden');
+      $('oauthVerifyLink').href = flow.verification_url;
+      $('oauthVerifyLink').textContent = flow.verification_url;
+      $('oauthUserCode').textContent = flow.user_code;
+      $('oauthPollState').textContent = 'Waiting for Google approval...';
+      clearInterval(pollTimer);
+      const intervalMs = Math.max(5000, (flow.interval || 5) * 1000);
+      pollTimer = setInterval(async () => {
+        try {
+          const r = await postJson('/api/setup/oauth/poll', { device_code: flow.device_code });
+          if (r.status === 'ok') {
+            clearInterval(pollTimer);
+            $('oauthPollState').textContent = 'Signed in!';
+            toast('Google TV OAuth connected');
+            loadSetup();
+          }
+        } catch (err) {
+          clearInterval(pollTimer);
+          $('oauthPollState').textContent = 'Error: ' + err.message;
+        }
+      }, intervalMs);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+  $('logoutOauthBtn').onclick = () => postJson('/api/setup/oauth/logout', {}).then(() => { toast('Signed out'); loadSetup(); }).catch(e => toast(e.message));
+  $('getLoungeCodeBtn').onclick = async () => {
+    try {
+      const r = await api('/api/lounge/code?refresh=1');
+      const out = $('loungeCodeOut');
+      out.textContent = '';
+      const code = document.createElement('div');
+      code.className = 'code-big';
+      code.textContent = r.code;
+      out.append(code);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+
+  // Start SSE stream + periodic room refresh
+  if (typeof EventSource !== 'undefined') {
+    const es = new EventSource('/api/events');
+    es.addEventListener('status', (ev) => {
+      try { applyStatus(JSON.parse(ev.data)); } catch (_) {}
+    });
+  } else {
+    setInterval(() => api('/api/status').then(applyStatus).catch(() => {}), 2000);
+  }
+  api('/api/status').then(applyStatus).catch(() => {});
+  loadRooms();
+  setInterval(loadRooms, 15000);
+  switchTab(currentTab);
+})();
+</script>
+</body>
+</html>

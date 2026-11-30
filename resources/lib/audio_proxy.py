@@ -1,0 +1,496 @@
+# -*- coding: utf-8 -*-
+"""
+    YTM4K - local audio stream proxy with next-track prebuffering.
+
+    Kodi plays http://127.0.0.1:<port>/audio/<video id>; the HTTP handler
+    calls AudioProxyManager.serve_request, which streams the signed
+    googlevideo URL that the resolver returns. The proxy gives Kodi:
+
+    * Byte ranges (RFC 7233) on HEAD and GET, so Kodi can seek.
+    * Stable URLs: a signed URL that expired (HTTP 403 or 410) is resolved
+      again once, and the request continues without an error.
+    * Gapless starts: prebuffer(video_id) loads the first bytes of the next
+      track on a background thread. A request that starts inside those
+      bytes gets them at once, and the rest streams from upstream.
+
+    Memory stays bounded: at most max_cache_tracks tracks (least recently
+    used first out), and at most prebuffer_bytes of audio per track.
+
+    Pure standard-library Python; zero Kodi imports.
+
+    SPDX-License-Identifier: GPL-2.0-only
+"""
+
+import collections
+import http.client
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+
+UPSTREAM_TIMEOUT = 15
+CHUNK_BYTES = 64 * 1024
+# googlevideo answers 403 (or 410) when the signed URL expired.
+EXPIRED_CODES = (403, 410)
+
+_VIDEO_ID = re.compile(r'[A-Za-z0-9_-]{11}')
+_TOKEN = r"[A-Za-z0-9!#$%&'*+.^_`|~-]+"
+_MIME = re.compile(r'%s/%s(?:\s*;[\x20-\x7e]*)?' % (_TOKEN, _TOKEN))
+_HEADER_NAME = re.compile(_TOKEN)
+_HEADER_VALUE = re.compile(r'[\x20-\x7e\t]*')
+_RANGE = re.compile(r'\s*bytes\s*=\s*([0-9]{0,18})\s*-\s*([0-9]{0,18})\s*')
+_CONTENT_RANGE = re.compile(r'\s*bytes\s+([0-9]{1,18})-([0-9]{1,18})/([0-9]{1,18})\s*')
+# What a failed or closed upstream connection raises.
+_READ_ERRORS = (OSError, ValueError, AttributeError, http.client.HTTPException)
+
+
+class ProxyError(Exception):
+    """The upstream stream or the resolver gave no usable answer."""
+
+
+class _Changed(ProxyError):
+    """Upstream sent another file than the cached size describes."""
+
+
+_FAILURES = (ProxyError,) + _READ_ERRORS
+
+
+def _default_open(request):
+    return urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
+
+
+def parse_range(header):
+    """Parse a single byte range header.
+
+    Return None to serve the whole file (no header, another unit, several
+    ranges, or invalid syntax: RFC 7233 lets a server ignore those),
+    (start, end or None) for 'bytes=start-[end]', or (None, length) for
+    the suffix range 'bytes=-length'.
+    """
+    match = _RANGE.fullmatch(header) if isinstance(header, str) else None
+    if not match or match.groups() == ('', ''):
+        return None
+    first, last = match.groups()
+    if not first:
+        return None, int(last)
+    start, end = int(first), int(last) if last else None
+    if end is not None and end < start:
+        return None
+    return start, end
+
+
+def satisfy(spec, size):
+    """Return the inclusive (start, end) that a range selects in size bytes, or None for 416."""
+    if spec is None:
+        return 0, size - 1
+    if size <= 0:
+        return None
+    start, end = spec
+    if start is None:
+        return (max(0, size - end), size - 1) if end else None
+    if start >= size:
+        return None
+    return start, size - 1 if end is None else min(end, size - 1)
+
+
+def _validated(info):
+    """Check the resolver answer: the URL and headers reach the network and the client."""
+    if not isinstance(info, dict):
+        raise ProxyError('resolver gave no stream')
+    url, mime = info.get('url'), info.get('mime')
+    if not (isinstance(url, str) and url.startswith(('https://', 'http://'))
+            and _HEADER_VALUE.fullmatch(url) and ' ' not in url and '\t' not in url):
+        raise ProxyError('resolver gave no usable URL')
+    if not (isinstance(mime, str) and _MIME.fullmatch(mime)):
+        raise ProxyError('resolver gave no usable MIME type')
+    headers = info.get('headers') or {}
+    if not (isinstance(headers, dict) and all(
+            isinstance(name, str) and _HEADER_NAME.fullmatch(name)
+            and isinstance(value, str) and _HEADER_VALUE.fullmatch(value)
+            for name, value in headers.items())):
+        raise ProxyError('resolver gave unusable headers')
+    duration = info.get('duration') or 0
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration < 0:
+        raise ProxyError('resolver gave an unusable duration')
+    return {'url': url, 'mime': mime, 'headers': dict(headers), 'duration': duration}
+
+
+def _status(response):
+    status = getattr(response, 'status', None)
+    return status if status is not None else response.getcode()
+
+
+class _Track(object):
+    """The cached state of one video: the resolved stream, the size, and the head bytes."""
+
+    def __init__(self, video_id):
+        self.video_id = video_id
+        self.lock = threading.Lock()  # one resolver call at a time
+        self.info = None
+        self.resolved_at = 0.0
+        self.size = None
+        self.head = None
+        self.ready = threading.Event()  # clear while a prebuffer runs
+        self.ready.set()
+        self.cancel = threading.Event()
+        self.worker = None
+
+
+class AudioProxyManager(object):
+    """Serve audio streams to Kodi from resolved, prebuffered upstream URLs."""
+
+    def __init__(self, resolver, prebuffer_bytes=512 * 1024, max_cache_tracks=3, url_ttl=1800,
+                 upstream_opener=None, clock=time.monotonic):
+        self._resolver = resolver
+        self.prebuffer_bytes = max(0, int(prebuffer_bytes))
+        self.max_cache_tracks = max(1, int(max_cache_tracks))
+        self.url_ttl = url_ttl
+        self._opener = upstream_opener or _default_open
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._tracks = collections.OrderedDict()
+        self._responses = {}  # open upstream response -> owning track (prebuffer) or None
+        self._closed = threading.Event()
+
+    # Cache
+
+    def _track(self, video_id):
+        with self._lock:
+            if self._closed.is_set():
+                raise ProxyError('proxy closed')
+            track = self._tracks.get(video_id)
+            if track is None:
+                track = self._tracks[video_id] = _Track(video_id)
+            self._tracks.move_to_end(video_id)
+            evicted = []
+            while len(self._tracks) > self.max_cache_tracks:
+                evicted.append(self._tracks.popitem(last=False)[1])
+        self._abort(evicted)
+        return track
+
+    def _abort(self, tracks):
+        """Stop the prebuffer downloads of tracks that left the cache."""
+        for track in tracks:
+            track.cancel.set()
+        with self._lock:
+            responses = [response for response, owner in self._responses.items()
+                         if owner is not None and owner.cancel.is_set()]
+        for response in responses:
+            self._release(response)
+
+    def cached_bytes(self):
+        """The number of prebuffered audio bytes held in memory."""
+        with self._lock:
+            return sum(len(track.head or b'') for track in self._tracks.values())
+
+    def invalidate(self, video_id=None):
+        """Forget one video (or all): the resolved URL, the size, and the head bytes.
+
+        Prebuffer downloads of the forgotten videos stop; requests that
+        already stream keep playing.
+        """
+        with self._lock:
+            if video_id is None:
+                tracks = list(self._tracks.values())
+                self._tracks.clear()
+            else:
+                track = self._tracks.pop(video_id, None)
+                tracks = [track] if track else []
+        self._abort(tracks)
+
+    def close(self, timeout=5.0):
+        """Stop every upstream download and wait for the prebuffer threads."""
+        self._closed.set()
+        with self._lock:
+            tracks = list(self._tracks.values())
+            self._tracks.clear()
+            responses = list(self._responses)
+        for track in tracks:
+            track.cancel.set()
+        for response in responses:
+            self._release(response)
+        deadline = time.monotonic() + timeout
+        for track in tracks:
+            if track.worker is not None:
+                track.worker.join(max(0.0, deadline - time.monotonic()))
+
+    # Upstream
+
+    def _resolve(self, track, stale_url=None):
+        """The stream of track; resolve again when the URL is old or stale_url failed."""
+        with track.lock:
+            info = track.info
+            if (info is not None and self._clock() - track.resolved_at < self.url_ttl
+                    and info['url'] != stale_url):
+                return info
+            try:
+                answer = self._resolver(track.video_id)
+            except Exception as exc:  # The resolver is a plug-in boundary.
+                raise ProxyError('resolver failed: %s' % exc) from exc
+            fresh = _validated(answer)
+            with self._lock:
+                if info is not None and fresh['mime'] != info['mime']:
+                    track.size, track.head = None, None
+                track.info, track.resolved_at = fresh, self._clock()
+            return fresh
+
+    def _register(self, response, owner):
+        """Track an open response so close() and invalidate() can stop the download."""
+        with self._lock:
+            stopped = self._closed.is_set() or (owner is not None and owner.cancel.is_set())
+            if not stopped:
+                self._responses[response] = owner
+        if stopped:
+            self._release(response)
+            raise ProxyError('download stopped')
+
+    def _release(self, response):
+        with self._lock:
+            self._responses.pop(response, None)
+        try:
+            response.close()
+        except _READ_ERRORS:
+            pass
+
+    def _open(self, track, start, end, owner=None):
+        """Open upstream bytes start..end (end None: to the end of the file).
+
+        Return (response, total) with the response at byte start. An
+        expired signed URL is resolved again once.
+        """
+        stale_url = None
+        for attempt in range(2):
+            info = self._resolve(track, stale_url)
+            headers = dict(info['headers'])
+            headers['Range'] = 'bytes=%d-%s' % (start, '' if end is None else end)
+            try:
+                response = self._opener(urllib.request.Request(info['url'], headers=headers))
+                break
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code not in EXPIRED_CODES or attempt:
+                    raise
+                stale_url = info['url']
+        self._register(response, owner)
+        try:
+            total = self._span(response, start)
+            with self._lock:
+                if track.size is None:
+                    track.size = total
+                elif track.size != total:
+                    # Another file than the cached head and size describe.
+                    track.size, track.head = total, None
+                    raise _Changed('upstream file changed')
+        except BaseException:
+            self._release(response)
+            raise
+        return response, total
+
+    @staticmethod
+    def _span(response, start):
+        """The total size of the file; a 200 answer is read up to byte start."""
+        status = _status(response)
+        if status == 206:
+            match = _CONTENT_RANGE.fullmatch(response.headers.get('Content-Range') or '')
+            if not match:
+                raise ProxyError('upstream sent no usable Content-Range')
+            first, last, total = (int(group) for group in match.groups())
+            if first != start or not first <= last < total:
+                raise ProxyError('upstream sent another range')
+            return total
+        if status == 200:
+            # The server ignored the range: skip to start in the whole file.
+            length = response.headers.get('Content-Length') or ''
+            if not (length.isascii() and length.isdigit()) or start >= int(length):
+                raise ProxyError('upstream sent no usable Content-Length')
+            total, skipped = int(length), 0
+            while skipped < start:
+                chunk = response.read(min(CHUNK_BYTES, start - skipped))
+                if not chunk:
+                    raise ProxyError('upstream ended early')
+                skipped += len(chunk)
+            return total
+        raise ProxyError('upstream answered HTTP %s' % status)
+
+    def _size(self, track):
+        response, total = self._open(track, 0, 0)
+        self._release(response)
+        return total
+
+    # Prebuffer
+
+    def prebuffer(self, video_id):
+        """Load the first prebuffer_bytes of video_id on a background thread.
+
+        Return an Event that is set when the head bytes are ready (or the
+        load failed), or None when prebuffering is off or the ID is bad.
+        """
+        if not self.prebuffer_bytes or not isinstance(video_id, str) or not _VIDEO_ID.fullmatch(video_id):
+            return None
+        try:
+            track = self._track(video_id)
+        except ProxyError:
+            return None
+        with self._lock:
+            if self._closed.is_set():
+                return None
+            if track.head is not None or not track.ready.is_set():
+                return track.ready
+            track.ready.clear()
+            # Start under the lock so close() never joins a thread that has not started.
+            track.worker = threading.Thread(target=self._prebuffer, args=(track,),
+                                            name='ytm4k-prebuffer-%s' % video_id, daemon=True)
+            track.worker.start()
+        return track.ready
+
+    def _prebuffer(self, track):
+        response = None
+        try:
+            response, total = self._open(track, 0, self.prebuffer_bytes - 1, owner=track)
+            wanted = min(total, self.prebuffer_bytes)
+            chunks, received = [], 0
+            while received < wanted and not track.cancel.is_set():
+                try:
+                    chunk = response.read(min(CHUNK_BYTES, wanted - received))
+                except _READ_ERRORS:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+            # Any bytes from the start serve a request; a short head is still a head.
+            with self._lock:
+                if chunks and not track.cancel.is_set():
+                    track.head = b''.join(chunks)
+        except _FAILURES:
+            pass  # Only an optimization: the request itself opens upstream.
+        finally:
+            if response is not None:
+                self._release(response)
+            track.ready.set()
+
+    # Requests
+
+    def serve_request(self, handler, video_id):
+        """Answer the GET or HEAD request of a BaseHTTPRequestHandler for video_id."""
+        if handler.command not in ('GET', 'HEAD'):
+            handler.send_response(405)
+            handler.send_header('Allow', 'GET, HEAD')
+            handler.send_header('Content-Length', '0')
+            handler.end_headers()
+            return
+        if not isinstance(video_id, str) or not _VIDEO_ID.fullmatch(video_id):
+            handler.send_error(404)
+            return
+        try:
+            track = self._track(video_id)
+        except ProxyError:
+            handler.send_error(503)
+            return
+        track.ready.wait(UPSTREAM_TIMEOUT)  # Let a running prebuffer finish first.
+        spec = parse_range(handler.headers.get('Range'))
+        try:
+            self._serve(handler, track, spec)
+        except OSError:
+            handler.close_connection = True  # Kodi closed the connection.
+
+    def _serve(self, handler, track, spec):
+        for attempt in range(2):
+            try:
+                plan = self._plan(handler.command, track, spec)
+                break
+            except _Changed:
+                if attempt:
+                    handler.send_error(502)
+                    return
+            except _FAILURES:
+                handler.send_error(502)
+                return
+        if plan[0] == 416:
+            self._send_unsatisfiable(handler, plan[1])
+            return
+        start, end, size, head, response = plan
+        self._send_headers(handler, track, spec is not None, start, end, size)
+        if handler.command == 'HEAD':
+            return
+        try:
+            if response is None:
+                handler.wfile.write(head[start:min(end + 1, len(head))])
+                start = len(head)
+            self._copy(handler, track, start, end, response)
+        except ProxyError:
+            handler.close_connection = True  # The headers are out: end the body short.
+
+    def _plan(self, method, track, spec):
+        """Return (416, size), or (start, end, size, head, response) for the answer.
+
+        response is the open upstream answer at start, or None when the
+        head bytes cover start (or for HEAD).
+        """
+        with self._lock:
+            size, head = track.size, track.head
+        if size is None and (method == 'HEAD' or (spec and spec[0] is None)):
+            size = self._size(track)
+        if size is not None:
+            span = satisfy(spec, size)
+            if span is None:
+                return 416, size
+            start, end = span
+        else:
+            start, end = spec or (0, None)
+        if method == 'HEAD' or (head and start < len(head)):
+            return start, end, size, head, None
+        try:
+            response, size = self._open(track, start, end)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 416:
+                raise
+            return 416, self._size(track)
+        return start, size - 1 if end is None else min(end, size - 1), size, head, response
+
+    @staticmethod
+    def _send_unsatisfiable(handler, size):
+        handler.send_response(416)
+        handler.send_header('Content-Range', 'bytes */%d' % size)
+        handler.send_header('Content-Length', '0')
+        handler.end_headers()
+
+    @staticmethod
+    def _send_headers(handler, track, partial, start, end, size):
+        handler.send_response(206 if partial else 200)
+        handler.send_header('Content-Type', track.info['mime'])
+        handler.send_header('Accept-Ranges', 'bytes')
+        handler.send_header('Content-Length', str(end - start + 1))
+        if partial:
+            handler.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        handler.end_headers()
+
+    def _copy(self, handler, track, start, end, response=None):
+        """Write upstream bytes start..end; reopen at the offset after a short or dropped answer."""
+        offset = start
+        while offset <= end:
+            if self._closed.is_set():
+                raise ProxyError('proxy closed')
+            if response is None:
+                try:
+                    response = self._open(track, offset, end)[0]
+                except _FAILURES as exc:
+                    raise ProxyError('upstream failed at byte %d' % offset) from exc
+            progressed = False
+            try:
+                while offset <= end:
+                    try:
+                        chunk = response.read(min(CHUNK_BYTES, end - offset + 1))
+                    except _READ_ERRORS:
+                        break
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    offset += len(chunk)
+                    progressed = True
+            finally:
+                self._release(response)
+                response = None
+            if not progressed:
+                raise ProxyError('upstream sent no bytes')

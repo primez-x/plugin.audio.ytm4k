@@ -1,0 +1,372 @@
+# Kodi Media Center language file
+# Addon Name: YTM4K (YouTube Music)
+# Addon id: plugin.audio.ytm4k
+# Addon Provider: primez-x
+msgid ""
+msgstr ""
+"Project-Id-Version: plugin.audio.ytm4k\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Language: en_GB\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgctxt "#32001"
+msgid "General"
+msgstr ""
+
+msgctxt "#32002"
+msgid "Account (Google TV OAuth)"
+msgstr ""
+
+msgctxt "#32003"
+msgid "Playback"
+msgstr ""
+
+msgctxt "#32004"
+msgid "Casting & Web-Cast"
+msgstr ""
+
+msgctxt "#32005"
+msgid "SponsorBlock (Music Videos)"
+msgstr ""
+
+msgctxt "#32006"
+msgid "Library & Cache"
+msgstr ""
+
+msgctxt "#32010"
+msgid "Room / Device name"
+msgstr ""
+
+msgctxt "#32011"
+msgid "Name shown in Web-Cast room picker and mobile Cast menus."
+msgstr ""
+
+msgctxt "#32012"
+msgid "Language (e.g. en)"
+msgstr ""
+
+msgctxt "#32013"
+msgid "Region (e.g. US)"
+msgstr ""
+
+msgctxt "#32020"
+msgid "Sign in with Google TV OAuth"
+msgstr ""
+
+msgctxt "#32021"
+msgid "Opens a QR code and pairing code to sign in from your phone."
+msgstr ""
+
+msgctxt "#32022"
+msgid "Sign out"
+msgstr ""
+
+msgctxt "#32023"
+msgid "Google Cloud TV OAuth Client ID"
+msgstr ""
+
+msgctxt "#32024"
+msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the Web-Cast /setup page."
+msgstr ""
+
+msgctxt "#32025"
+msgid "Google Cloud TV OAuth Client Secret"
+msgstr ""
+
+msgctxt "#32030"
+msgid "Playback mode"
+msgstr ""
+
+msgctxt "#32031"
+msgid "Play audio tracks through Kodi PAPlayer, switch to official music videos when available, or always use VideoPlayer."
+msgstr ""
+
+msgctxt "#32032"
+msgid "Audio only (PAPlayer)"
+msgstr ""
+
+msgctxt "#32033"
+msgid "Music video when available"
+msgstr ""
+
+msgctxt "#32034"
+msgid "Always video"
+msgstr ""
+
+msgctxt "#32035"
+msgid "Preferred audio codec"
+msgstr ""
+
+msgctxt "#32036"
+msgid "Opus offers up to ~165 kbps VBR; AAC offers ~131 kbps MP4."
+msgstr ""
+
+msgctxt "#32037"
+msgid "Opus (WebM, highest quality)"
+msgstr ""
+
+msgctxt "#32038"
+msgid "AAC (MP4, widest compatibility)"
+msgstr ""
+
+msgctxt "#32039"
+msgid "HDR video"
+msgstr ""
+
+msgctxt "#32040"
+msgid "Auto enables HDR VP9.2 on Kodi 22+; On forces HDR on Kodi 21 builds with add-on HDR support; Off disables HDR."
+msgstr ""
+
+msgctxt "#32041"
+msgid "Auto"
+msgstr ""
+
+msgctxt "#32042"
+msgid "On"
+msgstr ""
+
+msgctxt "#32043"
+msgid "Off"
+msgstr ""
+
+msgctxt "#32044"
+msgid "Prebuffer next track"
+msgstr ""
+
+msgctxt "#32045"
+msgid "Pre-resolve and buffer the start of the next queued song near the end of the current song."
+msgstr ""
+
+msgctxt "#32046"
+msgid "Autoplay radio mix when queue ends"
+msgstr ""
+
+msgctxt "#32047"
+msgid "Append related YouTube Music tracks when the last queued song finishes."
+msgstr ""
+
+msgctxt "#32048"
+msgid "Fetch synced lyrics (LRCLIB)"
+msgstr ""
+
+msgctxt "#32050"
+msgid "Enable Web-Cast remote & setup server"
+msgstr ""
+
+msgctxt "#32051"
+msgid "Serves the mobile-first Web-Cast remote and /setup page from Kodi."
+msgstr ""
+
+msgctxt "#32052"
+msgid "Web-Cast HTTP port"
+msgstr ""
+
+msgctxt "#32053"
+msgid "Allow LAN access (0.0.0.0)"
+msgstr ""
+
+msgctxt "#32054"
+msgid "Disable to restrict the HTTP server to 127.0.0.1 loopback only (disables phone Web-Cast and DIAL)."
+msgstr ""
+
+msgctxt "#32055"
+msgid "Discover sibling YTM4K rooms on LAN"
+msgstr ""
+
+msgctxt "#32056"
+msgid "Broadcasts and listens for other YTM4K Kodi boxes on the local network so Web-Cast can switch rooms."
+msgstr ""
+
+msgctxt "#32057"
+msgid "Enable YouTube Lounge receiver (Link with TV code)"
+msgstr ""
+
+msgctxt "#32058"
+msgid "Accepts cast commands and queues from the official YouTube phone app and desktop browser."
+msgstr ""
+
+msgctxt "#32059"
+msgid "Advertise DIAL on local network (SSDP)"
+msgstr ""
+
+msgctxt "#32060"
+msgid "Makes Kodi appear in the official YouTube app Cast menu on the same Wi-Fi network."
+msgstr ""
+
+msgctxt "#32061"
+msgid "Link with TV code"
+msgstr ""
+
+msgctxt "#32062"
+msgid "Display a 12-digit code for YouTube Settings -> Watch on TV -> Link with TV code."
+msgstr ""
+
+msgctxt "#32063"
+msgid "Show Web-Cast remote QR code"
+msgstr ""
+
+msgctxt "#32070"
+msgid "Skip non-music segments in Music Videos"
+msgstr ""
+
+msgctxt "#32071"
+msgid "Uses SponsorBlock to skip non-music intros, skits, and outros during VideoPlayer playback."
+msgstr ""
+
+msgctxt "#32072"
+msgid "Non-music sections (music_offtopic)"
+msgstr ""
+
+msgctxt "#32073"
+msgid "Intros, outros, and previews"
+msgstr ""
+
+msgctxt "#32074"
+msgid "Sponsors and self-promotion"
+msgstr ""
+
+msgctxt "#32075"
+msgid "Notify when a segment is skipped"
+msgstr ""
+
+msgctxt "#32080"
+msgid "Clear local listen history"
+msgstr ""
+
+msgctxt "#32081"
+msgid "Clear search history"
+msgstr ""
+
+msgctxt "#32082"
+msgid "Clear API metadata cache"
+msgstr ""
+
+msgctxt "#32100"
+msgid "Home (Quick Picks & Listen Again)"
+msgstr ""
+
+msgctxt "#32101"
+msgid "Quick Picks"
+msgstr ""
+
+msgctxt "#32102"
+msgid "Listen Again"
+msgstr ""
+
+msgctxt "#32103"
+msgid "Liked Songs"
+msgstr ""
+
+msgctxt "#32104"
+msgid "Library Playlists"
+msgstr ""
+
+msgctxt "#32105"
+msgid "Library Albums"
+msgstr ""
+
+msgctxt "#32106"
+msgid "Library Artists & Subscriptions"
+msgstr ""
+
+msgctxt "#32107"
+msgid "Charts & Trending"
+msgstr ""
+
+msgctxt "#32108"
+msgid "Moods & Genres"
+msgstr ""
+
+msgctxt "#32109"
+msgid "History"
+msgstr ""
+
+msgctxt "#32110"
+msgid "Local Favorites"
+msgstr ""
+
+msgctxt "#32111"
+msgid "Local Playlists"
+msgstr ""
+
+msgctxt "#32112"
+msgid "Search"
+msgstr ""
+
+msgctxt "#32113"
+msgid "New Search..."
+msgstr ""
+
+msgctxt "#32114"
+msgid "Web-Cast & Mobile Pairing"
+msgstr ""
+
+msgctxt "#32115"
+msgid "Sign in (Google TV OAuth)"
+msgstr ""
+
+msgctxt "#32116"
+msgid "All Tracks for Artist"
+msgstr ""
+
+msgctxt "#32117"
+msgid "Start Radio Mix"
+msgstr ""
+
+msgctxt "#32118"
+msgid "Play Next"
+msgstr ""
+
+msgctxt "#32119"
+msgid "Add to Queue"
+msgstr ""
+
+msgctxt "#32120"
+msgid "Play as Music Video"
+msgstr ""
+
+msgctxt "#32121"
+msgid "Play Audio Only"
+msgstr ""
+
+msgctxt "#32122"
+msgid "Toggle Audio / Video Mode"
+msgstr ""
+
+msgctxt "#32123"
+msgid "Add to Favorites"
+msgstr ""
+
+msgctxt "#32124"
+msgid "Remove from Favorites"
+msgstr ""
+
+msgctxt "#32125"
+msgid "Like on YouTube Music"
+msgstr ""
+
+msgctxt "#32126"
+msgid "Remove Like"
+msgstr ""
+
+msgctxt "#32127"
+msgid "Go to Artist"
+msgstr ""
+
+msgctxt "#32128"
+msgid "Go to Album"
+msgstr ""
+
+msgctxt "#32129"
+msgid "View Lyrics"
+msgstr ""
+
+msgctxt "#32130"
+msgid "Skipped non-music section"
+msgstr ""
+
+msgctxt "#32131"
+msgid "New Releases"
+msgstr ""
