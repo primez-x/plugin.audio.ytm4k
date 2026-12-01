@@ -553,12 +553,28 @@ class YTMPlugin(object):
             return
 
         if first == 'liked':
-            tracks = self.client.get_liked_songs(limit=200) if self.oauth.is_signed_in() else []
+            tracks = []
+            seen = set()
+            if self.oauth.is_signed_in():
+                try:
+                    for item in self.client.get_liked_songs(limit=200):
+                        vid = item.get('video_id')
+                        if vid and vid not in seen:
+                            seen.add(vid)
+                            tracks.append(item)
+                except Exception as exc:
+                    self._log('Liked songs error: %s' % exc, self.xbmc.LOGWARNING)
+            for item in self.store.get_favorites(limit=500):
+                vid = item.get('video_id')
+                if vid and vid not in seen:
+                    seen.add(vid)
+                    tracks.append(item)
             self._add_tracks(handle, tracks, list_context='liked')
             self.xbmcplugin.endOfDirectory(handle)
             return
 
         if first == 'playlists':
+            self.xbmcplugin.setContent(handle, 'files')
             pls = []
             if self.oauth.is_signed_in():
                 try:
@@ -572,6 +588,7 @@ class YTMPlugin(object):
             return
 
         if first == 'local_playlists':
+            self.xbmcplugin.setContent(handle, 'files')
             self._add_action(handle, '+ Create Local Playlist', 'manage', op='create_playlist', icon='DefaultAddSource.png')
             for pl in self.store.list_local_playlists():
                 self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
@@ -579,6 +596,7 @@ class YTMPlugin(object):
             return
 
         if first == 'albums':
+            self.xbmcplugin.setContent(handle, 'albums')
             albums = self.client.get_library_albums(limit=100) if self.oauth.is_signed_in() else []
             for alb in albums:
                 self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
@@ -586,6 +604,7 @@ class YTMPlugin(object):
             return
 
         if first == 'artists':
+            self.xbmcplugin.setContent(handle, 'artists')
             artists = self.client.get_library_artists(limit=100) if self.oauth.is_signed_in() else []
             for art in artists:
                 self._add_folder(handle, art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
@@ -599,6 +618,7 @@ class YTMPlugin(object):
             return
 
         if first == 'new_releases':
+            self.xbmcplugin.setContent(handle, 'albums')
             data = self.ctrl.get_explore() or {}
             for alb in data.get('new_releases') or []:
                 self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
@@ -606,6 +626,7 @@ class YTMPlugin(object):
             return
 
         if first == 'moods':
+            self.xbmcplugin.setContent(handle, 'files')
             data = self.ctrl.get_explore() or {}
             for mood in data.get('moods') or []:
                 if mood.get('params'):
@@ -614,6 +635,7 @@ class YTMPlugin(object):
             return
 
         if first == 'mood_playlists':
+            self.xbmcplugin.setContent(handle, 'files')
             pls = self.client.get_mood_playlists(params.get('params', ''))
             for pl in pls:
                 self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
@@ -669,7 +691,7 @@ class YTMPlugin(object):
             return
 
         if first == 'search':
-            query = params.get('q') or ''
+            query = (params.get('q') or '').strip()
             filt = params.get('filter') or None
             if not query and second == 'new':
                 kb = self.xbmc.Keyboard('', self._loc(32112))
@@ -679,19 +701,34 @@ class YTMPlugin(object):
                     return
                 query = kb.getText().strip()
             if not query:
+                if filt:
+                    self.xbmcplugin.endOfDirectory(handle)
+                    return
                 self._add_folder(handle, self._loc(32113), 'search/new', icon='DefaultAddonsSearch.png')
                 for past in self.store.get_searches(limit=25):
                     self._add_folder(handle, past, 'search', q=past, icon='DefaultAddonsSearch.png')
                 self.xbmcplugin.endOfDirectory(handle)
                 return
             res = self.ctrl.search(query, filter_type=filt)
-            self._add_tracks(handle, (res.get('tracks') or []) + (res.get('videos') or []), list_context='search:' + query[:32])
+            if filt == 'albums':
+                self.xbmcplugin.setContent(handle, 'albums')
+            elif filt == 'artists':
+                self.xbmcplugin.setContent(handle, 'artists')
+            elif filt == 'playlists':
+                self.xbmcplugin.setContent(handle, 'files')
+            tracks = (res.get('tracks') or []) + (res.get('videos') or [])
+            if tracks or filt in ('songs', 'videos', None):
+                content = 'musicvideos' if filt == 'videos' else 'songs'
+                self._add_tracks(handle, tracks, content=content, list_context='search:' + query[:32])
+            alb_prefix = '' if filt == 'albums' else '[Album] '
+            art_prefix = '' if filt == 'artists' else '[Artist] '
+            pl_prefix = '' if filt == 'playlists' else '[Playlist] '
             for alb in res.get('albums') or []:
-                self._add_folder(handle, '[Album] ' + alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
+                self._add_folder(handle, alb_prefix + alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
             for art in res.get('artists') or []:
-                self._add_folder(handle, '[Artist] ' + art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
+                self._add_folder(handle, art_prefix + art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
             for pl in res.get('playlists') or []:
-                self._add_folder(handle, '[Playlist] ' + pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
+                self._add_folder(handle, pl_prefix + pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
             self.xbmcplugin.endOfDirectory(handle)
             return
 

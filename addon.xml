@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.0" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.1" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.1.0
+        <news>v0.1.1
+- Clean filtered search labels and Kodi content types for skin global search widgets (songs, artists, albums, playlists, music videos).
+- Return an empty directory for filtered search calls with an empty query while keeping interactive search history for unfiltered search.
+- Include local favorites in Liked Songs when signed out and merge local favorites without duplicates when signed in.
+
+v0.1.0
 - First release: self-contained YouTube Music for Kodi (signed-out mode and Google TV OAuth mode).
 - Dynamic Home, Quick Picks, Listen Again, Charts, Moods &amp; Genres, Search, Artist "All tracks", Local Favorites/Playlists/History, and synced lyrics via LRCLIB.
 - Playback mode setting (Audio only, Music video when available, Always video) with on-the-fly Song/Video switching, DASH 4K60/HDR10 video playback, SponsorBlock off-topic skipping, and local audio proxy with next-track prebuffering.

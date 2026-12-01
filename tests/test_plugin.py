@@ -161,7 +161,8 @@ def _install_kodi_stubs(profile_dir, settings=None):
     xbmcplugin = types.ModuleType('xbmcplugin')
     xbmcplugin.entries = []
     xbmcplugin.resolved = []
-    xbmcplugin.setContent = lambda h, c: None
+    xbmcplugin.contents = []
+    xbmcplugin.setContent = lambda h, c: xbmcplugin.contents.append(c)
     xbmcplugin.addDirectoryItem = lambda h, u, li, isFolder=False, totalItems=0: xbmcplugin.entries.append((u, li, isFolder))
     xbmcplugin.endOfDirectory = lambda h, succeeded=True: None
     xbmcplugin.setResolvedUrl = lambda h, ok, li: xbmcplugin.resolved.append((ok, li))
@@ -201,6 +202,26 @@ class _FakeClient(object):
 
     def get_charts(self, country='US'):
         return {'songs': [{'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}]}
+
+    def get_liked_songs(self, limit=200):
+        return [{'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}]
+
+    def search(self, query, filter_type=None, limit=40):
+        if filter_type == 'artists':
+            return {'tracks': [], 'videos': [], 'albums': [], 'artists': [{'id': 'UC123', 'title': 'Daft Punk'}], 'playlists': []}
+        if filter_type == 'albums':
+            return {'tracks': [], 'videos': [], 'albums': [{'id': 'MPREb_1', 'title': 'Discovery'}], 'artists': [], 'playlists': []}
+        if filter_type == 'playlists':
+            return {'tracks': [], 'videos': [], 'albums': [], 'artists': [], 'playlists': [{'id': 'PL123', 'title': 'Daft Mix'}]}
+        if filter_type == 'videos':
+            return {'tracks': [], 'videos': [{'video_id': 'a5uQMwRMHcs', 'title': 'Instant Crush MV', 'artist': 'Daft Punk', 'duration': 339}], 'albums': [], 'artists': [], 'playlists': []}
+        return {
+            'tracks': [{'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}],
+            'videos': [],
+            'albums': [{'id': 'MPREb_1', 'title': 'Discovery'}],
+            'artists': [{'id': 'UC123', 'title': 'Daft Punk'}],
+            'playlists': [{'id': 'PL123', 'title': 'Daft Mix'}],
+        }
 
     def find_official_music_video(self, title, artist, audio_video_id=''):
         if title == 'Instant Crush':
@@ -321,6 +342,53 @@ class PluginTest(unittest.TestCase):
         self.assertTrue(ok2)
         self.assertEqual(li2.path, 'http://127.0.0.1:8765/audio/dQw4w9WgXcQ')
         self.assertEqual(home.getProperty('YTM4K.IsVideo'), '')
+
+    def test_filtered_search_omits_redundant_prefixes_and_handles_empty_query(self):
+        plug, xp, _ = self._make_plugin()
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?filter=artists&q=')
+        self.assertEqual(xp.entries, [])
+
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?filter=artists&q=daft%20punk')
+        self.assertEqual([li.label for _u, li, _f in xp.entries], ['Daft Punk'])
+        self.assertEqual(xp.contents[-1], 'artists')
+
+        xp.entries.clear()
+        xp.contents.clear()
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?filter=albums&q=daft%20punk')
+        self.assertEqual([li.label for _u, li, _f in xp.entries], ['Discovery'])
+        self.assertEqual(xp.contents[-1], 'albums')
+
+        xp.entries.clear()
+        xp.contents.clear()
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?filter=playlists&q=daft%20punk')
+        self.assertEqual([li.label for _u, li, _f in xp.entries], ['Daft Mix'])
+        self.assertEqual(xp.contents[-1], 'files')
+
+        xp.entries.clear()
+        xp.contents.clear()
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?filter=videos&q=daft%20punk')
+        self.assertEqual([li.label for _u, li, _f in xp.entries], ['Instant Crush MV'])
+        self.assertEqual(xp.contents[-1], 'musicvideos')
+
+        # Unfiltered search keeps type prefixes so mixed results stay distinct.
+        xp.entries.clear()
+        plug.dispatch('plugin://plugin.audio.ytm4k/search/', 1, '?q=daft%20punk')
+        labels = [li.label for _u, li, _f in xp.entries]
+        self.assertIn('[Album] Discovery', labels)
+        self.assertIn('[Artist] Daft Punk', labels)
+        self.assertIn('[Playlist] Daft Mix', labels)
+
+    def test_liked_uses_local_favorites_when_signed_out_and_merges_when_signed_in(self):
+        plug_out, xp_out, _ = self._make_plugin(signed_in=False)
+        plug_out.store.add_favorite({'video_id': 'dQw4w9WgXcQ', 'title': 'Local Fav', 'artist': 'Rick'})
+        plug_out.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual([li.label for _u, li, _f in xp_out.entries], ['Local Fav'])
+
+        plug_in, xp_in, _ = self._make_plugin(signed_in=True)
+        plug_in.store.add_favorite({'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk'})
+        plug_in.store.add_favorite({'video_id': 'dQw4w9WgXcQ', 'title': 'Local Fav', 'artist': 'Rick'})
+        plug_in.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual([li.label for _u, li, _f in xp_in.entries], ['Instant Crush', 'Local Fav'])
 
 
 if __name__ == '__main__':
