@@ -58,12 +58,18 @@ def _time_to_seconds(value):
         return 0.0
 
 
-def get_playback_state(xbmc_mod, home_win=None):
-    """Inspect active Kodi player and YTM4K Home properties."""
-    playerid, ptype = get_active_player(xbmc_mod)
+def get_volume_state(xbmc_mod):
+    """Return (volume, muted) from Kodi Application.GetProperties."""
     volume_info = jsonrpc(xbmc_mod, 'Application.GetProperties', {'properties': ['volume', 'muted']}) or {}
     volume = int(volume_info.get('volume', 80)) if isinstance(volume_info, dict) else 80
     muted = bool(volume_info.get('muted')) if isinstance(volume_info, dict) else False
+    return volume, muted
+
+
+def get_playback_state(xbmc_mod, home_win=None):
+    """Inspect active Kodi player and YTM4K Home properties."""
+    playerid, ptype = get_active_player(xbmc_mod)
+    volume, muted = get_volume_state(xbmc_mod)
 
     base = {
         'playing': False,
@@ -297,12 +303,18 @@ def clear_queue(xbmc_mod, playback_mode='audio_only'):
     return True
 
 
-def execute_transport(xbmc_mod, action, seconds=None, level=None):
-    playerid, _ptype = get_active_player(xbmc_mod)
+def execute_transport(xbmc_mod, action, seconds=None, level=None, muted=None):
     if action == 'volume' and level is not None:
-        clamped = max(0, min(100, int(level)))
-        jsonrpc(xbmc_mod, 'Application.SetVolume', {'volume': clamped})
-        return {'ok': True, 'volume': clamped}
+        clamped = max(0, min(100, int(round(float(level)))))
+        res = jsonrpc(xbmc_mod, 'Application.SetVolume', {'volume': clamped})
+        actual = int(res) if isinstance(res, (int, float)) and not isinstance(res, bool) else clamped
+        return {'ok': True, 'volume': actual}
+    if action == 'mute' and muted is not None:
+        flag = bool(muted)
+        res = jsonrpc(xbmc_mod, 'Application.SetMute', {'mute': flag})
+        actual = bool(res) if isinstance(res, bool) else flag
+        return {'ok': True, 'muted': actual}
+    playerid, _ptype = get_active_player(xbmc_mod)
     if playerid is None:
         return {'ok': False, 'error': 'No active player'}
     if action == 'play_pause':

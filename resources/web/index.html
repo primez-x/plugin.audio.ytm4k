@@ -246,6 +246,14 @@
   let lrcLines = [];
   let lyricsTrackId = '';
   let pollTimer = null;
+  let volInFlight = false;
+  let volQueuedLevel = null;
+  let volHoldUntil = 0;
+  let volPendingTarget = null;
+  let scrubInFlight = false;
+  let scrubQueuedTarget = null;
+  let scrubHoldUntil = 0;
+  let scrubPendingTarget = null;
 
   function toast(msg) {
     const el = $('toast');
@@ -623,13 +631,29 @@
     $('btnLike').style.color = st.liked ? '#ff3b4a' : '';
 
     const pos = st.position || 0, dur = st.duration || 0;
+    const nowMs = Date.now();
     $('npTime').textContent = fmtTime(pos) + ' / ' + fmtTime(dur);
-    if (!$('scrub')._dragging) {
-      $('scrub').max = Math.max(1, Math.round(dur));
-      $('scrub').value = Math.round(pos);
+    if (!$('scrub')._dragging && !scrubInFlight) {
+      if (scrubPendingTarget !== null && Math.abs(Math.round(pos) - scrubPendingTarget) <= 2) {
+        scrubPendingTarget = null;
+        scrubHoldUntil = 0;
+      }
+      if (nowMs >= scrubHoldUntil) {
+        scrubPendingTarget = null;
+        $('scrub').max = Math.max(1, Math.round(dur));
+        $('scrub').value = Math.round(pos);
+      }
     }
-    if (typeof st.volume === 'number' && !$('vol')._dragging) {
-      $('vol').value = Math.round(st.volume);
+    if (typeof st.volume === 'number' && !$('vol')._dragging && !volInFlight) {
+      const serverVol = Math.round(st.volume);
+      if (volPendingTarget !== null && serverVol === volPendingTarget) {
+        volPendingTarget = null;
+        volHoldUntil = 0;
+      }
+      if (nowMs >= volHoldUntil) {
+        volPendingTarget = null;
+        $('vol').value = serverVol;
+      }
     }
     if (st.video_id && st.video_id !== lyricsTrackId && currentTab === 'lyrics') {
       loadLyrics(false);
@@ -656,15 +680,69 @@
   $('btnMode').onclick = () => postJson('/api/mode', { mode: 'toggle', reopen: true }).then(r => toast('Mode: ' + r.playback_mode)).catch(e => toast(e.message));
   $('btnLike').onclick = () => postJson('/api/like', { video_id: lastStatus.video_id }).then(r => toast(r.liked ? 'Liked' : 'Removed like')).catch(e => toast(e.message));
 
+  function flushSeek(target) {
+    scrubPendingTarget = target;
+    if (scrubInFlight) {
+      scrubQueuedTarget = target;
+      return;
+    }
+    scrubInFlight = true;
+    scrubQueuedTarget = null;
+    postJson('/api/transport', { action: 'seek', seconds: target }).catch(e => {
+      scrubPendingTarget = null;
+      scrubHoldUntil = 0;
+      toast(e.message);
+    }).finally(() => {
+      scrubInFlight = false;
+      if (scrubQueuedTarget !== null) {
+        const next = scrubQueuedTarget;
+        scrubQueuedTarget = null;
+        flushSeek(next);
+      } else if (scrubPendingTarget !== null) {
+        scrubHoldUntil = Date.now() + 800;
+      }
+    });
+  }
   $('scrub').oninput = () => { $('scrub')._dragging = true; };
+  $('scrub').onpointerup = () => { $('scrub')._dragging = false; };
+  $('scrub').onblur = () => { $('scrub')._dragging = false; };
   $('scrub').onchange = () => {
     $('scrub')._dragging = false;
-    postJson('/api/transport', { action: 'seek', seconds: Number($('scrub').value) }).catch(e => toast(e.message));
+    flushSeek(Number($('scrub').value));
   };
-  $('vol').oninput = () => { $('vol')._dragging = true; };
+
+  function flushVolume(level) {
+    volPendingTarget = level;
+    if (volInFlight) {
+      volQueuedLevel = level;
+      return;
+    }
+    volInFlight = true;
+    volQueuedLevel = null;
+    postJson('/api/transport', { action: 'volume', level }).catch(e => {
+      volPendingTarget = null;
+      volHoldUntil = 0;
+      toast(e.message);
+    }).finally(() => {
+      volInFlight = false;
+      if (volQueuedLevel !== null) {
+        const next = volQueuedLevel;
+        volQueuedLevel = null;
+        flushVolume(next);
+      } else if (volPendingTarget !== null) {
+        volHoldUntil = Date.now() + 400;
+      }
+    });
+  }
+  $('vol').oninput = () => {
+    $('vol')._dragging = true;
+    flushVolume(Number($('vol').value));
+  };
+  $('vol').onpointerup = () => { $('vol')._dragging = false; };
+  $('vol').onblur = () => { $('vol')._dragging = false; };
   $('vol').onchange = () => {
     $('vol')._dragging = false;
-    postJson('/api/transport', { action: 'volume', level: Number($('vol').value) }).catch(e => toast(e.message));
+    flushVolume(Number($('vol').value));
   };
 
   $('saveSettingsBtn').onclick = () => {

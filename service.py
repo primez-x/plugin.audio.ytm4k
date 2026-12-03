@@ -14,6 +14,7 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import json
 import os
 import sys
 import threading
@@ -122,6 +123,7 @@ class YTMService(object):
         self._prebuffered_for = ''
         self._autoplayed_for = ''
         self._last_lounge_sig = None
+        self._last_lounge_vol = None
         self._lounge_idle_ticks = 0
 
     def _migrate_gui_secret(self):
@@ -182,6 +184,21 @@ class YTMService(object):
         t.start()
 
     def handle_notification(self, sender, method, data):
+        if sender == 'xbmc' and method == 'Application.OnVolumeChanged':
+            try:
+                payload = json.loads(data) if isinstance(data, str) and data else (data if isinstance(data, dict) else {})
+            except (TypeError, ValueError):
+                payload = {}
+            if isinstance(payload, dict) and 'volume' in payload:
+                vol = int(round(float(payload['volume'])))
+                muted = bool(payload.get('muted'))
+                self._last_lounge_vol = (vol, muted)
+                for recv in self.lounge_receivers.values():
+                    if recv.has_senders:
+                        recv.notify_local_volume(vol, muted)
+            if self.http_server:
+                self.http_server.notify_status_change()
+            return
         if sender != ADDON_ID:
             return
         name = str(method or '').split('.')[-1]
@@ -229,6 +246,7 @@ class YTMService(object):
                     screen_name=room_name,
                     on_command=self.ctrl.handle_lounge_command,
                     get_state=self._lounge_state,
+                    get_volume=lambda: kodi_bridge.get_volume_state(self.xbmc),
                     log=self._log,
                 )
                 for theme in lounge.THEMES
@@ -355,7 +373,10 @@ class YTMService(object):
     def _push_lounge_state_async(self):
         for recv in self.lounge_receivers.values():
             if recv.has_senders:
-                self._spawn(recv.report_now_playing, 'ytm4k-lounge-push')
+                if self._sync_workers:
+                    recv.report_now_playing()
+                else:
+                    recv.request_report()
 
     def tick(self, player, now=None):
         """One 1-second service iteration (non-blocking)."""
@@ -448,10 +469,16 @@ class YTMService(object):
             self._autoplayed_for = current_id
             self._append_autoplay_async(current_id, mode)
 
-        sig = (current_id, state.get('paused'), int(pos // 5), state.get('volume'), state.get('muted'))
+        sig = (current_id, state.get('paused'), int(pos // 5))
         if sig != self._last_lounge_sig:
             self._last_lounge_sig = sig
             self._push_lounge_state_async()
+        vol_sig = (state.get('volume'), state.get('muted'))
+        if vol_sig != self._last_lounge_vol:
+            self._last_lounge_vol = vol_sig
+            for recv in self.lounge_receivers.values():
+                if recv.has_senders:
+                    recv.notify_local_volume(vol_sig[0], vol_sig[1])
 
         # Gate SponsorBlock skipping and resume-position saves on steady forward progress.
         prev, self._prev_sample = self._prev_sample, pos

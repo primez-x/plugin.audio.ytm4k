@@ -374,6 +374,7 @@ class YTMController(object):
             action,
             seconds=data.get('seconds'),
             level=data.get('level'),
+            muted=data.get('muted'),
         )
 
     def set_playback_mode(self, mode, reopen=True):
@@ -489,8 +490,30 @@ class YTMController(object):
             self.transport({'action': 'previous'})
         elif name == 'seekTo' and payload.get('newTime') is not None:
             self.transport({'action': 'seek', 'seconds': float(payload['newTime'])})
-        elif name == 'setVolume' and payload.get('volume') is not None:
-            self.transport({'action': 'volume', 'level': int(float(payload['volume']))})
+        elif name == 'setVolume':
+            result = {}
+            raw_vol = payload.get('volume')
+            raw_delta = payload.get('delta')
+            raw_muted = payload.get('muted')
+            if raw_vol is not None:
+                vol_res = self.transport({'action': 'volume', 'level': int(round(float(raw_vol)))})
+                if isinstance(vol_res, dict) and 'volume' in vol_res:
+                    result['volume'] = int(vol_res['volume'])
+            elif raw_delta is not None:
+                cur_vol, _cur_muted = kodi_bridge.get_volume_state(self.xbmc)
+                target = max(0, min(100, cur_vol + int(round(float(raw_delta)))))
+                vol_res = self.transport({'action': 'volume', 'level': target})
+                if isinstance(vol_res, dict) and 'volume' in vol_res:
+                    result['volume'] = int(vol_res['volume'])
+            if raw_muted is not None:
+                if isinstance(raw_muted, str):
+                    muted_bool = raw_muted.strip().lower() == 'true'
+                else:
+                    muted_bool = bool(raw_muted)
+                mute_res = self.transport({'action': 'mute', 'muted': muted_bool})
+                if isinstance(mute_res, dict) and 'muted' in mute_res:
+                    result['muted'] = bool(mute_res['muted'])
+            return result
 
     # --- Setup / OAuth Actions ---
 

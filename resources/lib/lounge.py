@@ -20,6 +20,7 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import http.client
 import json
 import random
 import string
@@ -56,6 +57,11 @@ STATE_STOPPED = 4
 # A cast request that Kodi has not started within this time no longer
 # overrides the reported Kodi state.
 CAST_LOAD_TIMEOUT = 45.0
+# Seconds to hold back volume reports while a remote adjusts volume.
+REMOTE_VOLUME_HOLD = 1.0
+# Coalescing windows for outbound onVolumeChanged events.
+REMOTE_VOLUME_DEBOUNCE = 0.5
+LOCAL_VOLUME_DEBOUNCE = 0.2
 
 # Screen identity reported to remotes in loungeStatus.
 DEVICE_INFO = json.dumps({
@@ -151,11 +157,110 @@ def _default_request(url, data=None, headers=None, timeout=30):
         return resp.read()
 
 
+class _KeepAlivePoster(object):
+    """Persistent HTTP/1.1 keep-alive POST client for serialized Lounge events."""
+
+    def __init__(self, timeout=10, stop_event=None):
+        self._timeout = timeout
+        self._stop = stop_event
+        self._conn_lock = threading.Lock()
+        self._conn = None
+        self._target = None
+
+    def _is_stopped(self):
+        return self._stop is not None and self._stop.is_set()
+
+    def close(self):
+        with self._conn_lock:
+            conn = self._conn
+            self._conn = None
+            self._target = None
+        if conn is not None:
+            sock_obj = getattr(conn, 'sock', None)
+            if sock_obj is not None:
+                try:
+                    sock_obj.shutdown(2)
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _connect(self, scheme, host, port, timeout):
+        target = (scheme, host, port)
+        with self._conn_lock:
+            if self._is_stopped():
+                raise OSError('Poster stopped')
+            if self._conn is not None and self._target == target:
+                return self._conn
+            old_conn = self._conn
+            if scheme == 'https':
+                conn = http.client.HTTPSConnection(host, port or 443, timeout=timeout)
+            else:
+                conn = http.client.HTTPConnection(host, port or 80, timeout=timeout)
+            self._conn = conn
+            self._target = target
+        if old_conn is not None:
+            try:
+                old_conn.close()
+            except Exception:
+                pass
+        return conn
+
+    def post(self, url, data, headers=None, timeout=None):
+        parts = urllib.parse.urlsplit(url)
+        scheme = parts.scheme or 'https'
+        host = parts.hostname
+        port = parts.port
+        path = parts.path or '/'
+        if parts.query:
+            path = path + '?' + parts.query
+        req_headers = {'User-Agent': USER_AGENT, 'Connection': 'keep-alive'}
+        if headers:
+            req_headers.update(headers)
+        effective_timeout = self._timeout if timeout is None else timeout
+
+        for attempt in range(2):
+            if self._is_stopped():
+                raise OSError('Poster stopped')
+            conn = self._connect(scheme, host, port, effective_timeout)
+            try:
+                conn.request('POST', path, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                if resp.status >= 400:
+                    self.close()
+                    raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
+                return body
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                BrokenPipeError,
+                ConnectionResetError,
+            ):
+                self.close()
+                if attempt == 1 or self._is_stopped():
+                    raise
+            except urllib.error.HTTPError:
+                raise
+            except Exception:
+                self.close()
+                raise
+
+
+def _parse_bool_arg(value):
+    if isinstance(value, str):
+        return value.strip().lower() == 'true'
+    return bool(value)
+
+
 class LoungeReceiver(object):
     """YouTube Lounge receiver session running in a background thread."""
 
     def __init__(self, store, theme=THEME_YOUTUBE, screen_name='Kodi YTM4K', on_command=None,
-                 get_state=None, http_request=None, http_stream=None, log=None):
+                 get_state=None, get_volume=None, http_request=None, http_stream=None, log=None, clock=None):
         if theme not in THEMES:
             raise ValueError('Unknown Lounge theme: %s' % theme)
         self.store = store
@@ -165,13 +270,19 @@ class LoungeReceiver(object):
         self.screen_name = str(screen_name or 'Kodi YTM4K')
         self._on_command = on_command or (lambda name, data: None)
         self._get_state = get_state or (lambda: {})
+        self._get_volume = get_volume
         self._http = http_request or _default_request
         self._http_stream = http_stream or (None if http_request else _default_open)
         self._log = log or (lambda msg: None)
+        self._clock = clock or time.monotonic
 
         self._lock = threading.Lock()
+        self._tx_cond = threading.Condition(self._lock)
+        self._send_lock = threading.RLock()
         self._stop = threading.Event()
+        self._poster = None if http_request else _KeepAlivePoster(timeout=10, stop_event=self._stop)
         self._thread = None
+        self._tx_thread = None
         self._active_stream = None
 
         self.screen_id = ''
@@ -192,6 +303,11 @@ class LoungeReceiver(object):
         # Last navigation and volume values sent, so remotes only get changes.
         self._sent_nav = None
         self._sent_volume = None
+        # Coalesced outbound report and volume deadlines protected by _tx_cond.
+        self._pending_report = False
+        self._pending_volume_at = None
+        self._pending_force_volume = False
+        self._remote_volume_until = 0.0
 
     def _ensure_device_id(self):
         key = 'lounge_device_id' + self._kv_suffix
@@ -326,13 +442,19 @@ class LoungeReceiver(object):
     def open_session(self):
         """Open a bc/bind session and extract SID and gsessionid."""
         self.refresh_lounge_token()
-        self.sid = ''
-        self.gsessionid = ''
-        self.last_aid = None
-        self.ofs = 0
-        self.senders = {}
-        with self._lock:
+        with self._tx_cond:
+            self.sid = ''
+            self.gsessionid = ''
+            self.last_aid = None
+            self.ofs = 0
             self.rid = 1
+            self.senders = {}
+            self._sent_nav = None
+            self._sent_volume = None
+            self._pending_report = False
+            self._pending_volume_at = None
+            self._pending_force_volume = False
+            self._remote_volume_until = 0.0
         query = urllib.parse.urlencode(self._bind_params({'TYPE': 'xmlhttp', 'deviceInfo': DEVICE_INFO}))
         body = urllib.parse.urlencode({'count': '0'}).encode('utf-8')
         raw = self._http(
@@ -406,35 +528,39 @@ class LoungeReceiver(object):
         return all_events
 
     def send_events(self, events):
-        """Send outbound screen events in one bind POST.
+        """Send outbound screen events in one serialized bind POST.
 
         ``events`` is a list of (name, payload) pairs, for example nowPlaying
         and onStateChange. ``ofs`` counts the maps sent in this session and
         starts at 0.
         """
-        if not self.sid or not events:
+        if not events:
             return False
-        with self._lock:
-            ofs = self.ofs
-            self.ofs += len(events)
-        form = {'count': str(len(events)), 'ofs': str(ofs)}
-        for index, (name, payload) in enumerate(events):
-            prefix = 'req%d_' % index
-            form[prefix + '_sc'] = name
-            for key, value in (payload or {}).items():
-                form[prefix + str(key)] = str(value).lower() if isinstance(value, bool) else str(value)
-        query = urllib.parse.urlencode(self._bind_params({'TYPE': 'xmlhttp'}))
-        try:
-            self._http(
-                BIND_URL + '?' + query,
-                data=urllib.parse.urlencode(form).encode('utf-8'),
-                headers={'Content-Type': 'application/x-www-form-urlencoded'},
-                timeout=10,
-            )
-            return True
-        except Exception as exc:
-            self._log('Lounge (%s) send %s failed: %s' % (self.theme, '+'.join(n for n, _ in events), exc))
-            return False
+        with self._send_lock:
+            if not self.sid:
+                return False
+            with self._lock:
+                ofs = self.ofs
+                self.ofs += len(events)
+            form = {'count': str(len(events)), 'ofs': str(ofs)}
+            for index, (name, payload) in enumerate(events):
+                prefix = 'req%d_' % index
+                form[prefix + '_sc'] = name
+                for key, value in (payload or {}).items():
+                    form[prefix + str(key)] = str(value).lower() if isinstance(value, bool) else str(value)
+            query = urllib.parse.urlencode(self._bind_params({'TYPE': 'xmlhttp'}))
+            url = BIND_URL + '?' + query
+            body = urllib.parse.urlencode(form).encode('utf-8')
+            headers = {'Content-Type': 'application/x-www-form-urlencoded'}
+            try:
+                if self._poster is not None:
+                    self._poster.post(url, data=body, headers=headers, timeout=10)
+                else:
+                    self._http(url, data=body, headers=headers, timeout=10)
+                return True
+            except Exception as exc:
+                self._log('Lounge (%s) send %s failed: %s' % (self.theme, '+'.join(n for n, _ in events), exc))
+                return False
 
     def _cpn_for(self, video_id):
         """Return a stable client playback nonce for the current video."""
@@ -449,7 +575,7 @@ class LoungeReceiver(object):
         Returns a dict with video_id, state, position, duration, list_id and
         index, or None when nothing was cast and Kodi plays nothing.
         """
-        ts = time.time() if now is None else now
+        ts = self._clock() if now is None else now
         info = info or {}
         cast = self._cast
         kodi_vid = str(info.get('video_id') or '')
@@ -504,42 +630,194 @@ class LoungeReceiver(object):
         Sends nowPlaying and onStateChange, plus onHasPreviousNextChanged and
         onVolumeChanged when those values changed since the last report.
         """
-        info = (state if state is not None else self._get_state()) or {}
-        player = self.player_state(info)
-        if player is None:
-            events = [
-                ('nowPlaying', {}),
-                ('onStateChange', {'state': STATE_IDLE, 'currentTime': 0, 'duration': 0,
-                                   'loadedTime': 0, 'seekableStartTime': 0, 'seekableEndTime': 0}),
-            ]
-        else:
-            self._seek_to_cast_start(player)
-            duration = '%.3f' % player['duration']
-            position = '%.3f' % player['position']
-            loaded = duration if player['state'] in (STATE_PLAYING, STATE_PAUSED, STATE_LOADING) else '0'
-            timing = {
-                'currentTime': position,
-                'duration': duration,
-                'loadedTime': loaded,
-                'seekableStartTime': '0',
-                'seekableEndTime': duration,
-                'cpn': self._cpn_for(player['video_id']),
-            }
-            now_playing = dict(timing, videoId=player['video_id'], state=player['state'])
-            if player['list_id']:
-                now_playing['listId'] = player['list_id']
-                now_playing['currentIndex'] = player['index']
-            events = [('nowPlaying', now_playing), ('onStateChange', dict(timing, state=player['state']))]
-        nav = (bool(info.get('has_previous')), bool(info.get('has_next')))
-        if nav != self._sent_nav:
-            self._sent_nav = nav
-            events.append(('onHasPreviousNextChanged', {'hasPrevious': nav[0], 'hasNext': nav[1]}))
-        if 'volume' in info:
-            volume = (int(info['volume']), bool(info.get('muted')))
-            if volume != self._sent_volume:
-                self._sent_volume = volume
-                events.append(('onVolumeChanged', {'volume': volume[0], 'muted': volume[1]}))
-        return self.send_events(events)
+        with self._send_lock:
+            info = (state if state is not None else self._get_state()) or {}
+            player = self.player_state(info)
+            if player is None:
+                events = [
+                    ('nowPlaying', {}),
+                    ('onStateChange', {'state': STATE_IDLE, 'currentTime': 0, 'duration': 0,
+                                       'loadedTime': 0, 'seekableStartTime': 0, 'seekableEndTime': 0}),
+                ]
+            else:
+                self._seek_to_cast_start(player)
+                duration = '%.3f' % player['duration']
+                position = '%.3f' % player['position']
+                loaded = duration if player['state'] in (STATE_PLAYING, STATE_PAUSED, STATE_LOADING) else '0'
+                timing = {
+                    'currentTime': position,
+                    'duration': duration,
+                    'loadedTime': loaded,
+                    'seekableStartTime': '0',
+                    'seekableEndTime': duration,
+                    'cpn': self._cpn_for(player['video_id']),
+                }
+                now_playing = dict(timing, videoId=player['video_id'], state=player['state'])
+                if player['list_id']:
+                    now_playing['listId'] = player['list_id']
+                    now_playing['currentIndex'] = player['index']
+                events = [('nowPlaying', now_playing), ('onStateChange', dict(timing, state=player['state']))]
+            nav = (bool(info.get('has_previous')), bool(info.get('has_next')))
+            with self._lock:
+                if nav != self._sent_nav:
+                    self._sent_nav = nav
+                    events.append(('onHasPreviousNextChanged', {'hasPrevious': nav[0], 'hasNext': nav[1]}))
+                if 'volume' in info:
+                    volume = (max(0, min(100, int(info['volume']))), bool(info.get('muted')))
+                    remote_active = self._clock() < self._remote_volume_until
+                    if not remote_active and volume != self._sent_volume:
+                        self._sent_volume = volume
+                        events.append(('onVolumeChanged', {'volume': volume[0], 'muted': volume[1]}))
+            return self.send_events(events)
+
+    def _read_live_volume(self):
+        """Read current (volume, muted) directly from Kodi."""
+        if self._get_volume is not None:
+            vol, muted = self._get_volume()
+            return (max(0, min(100, int(vol))), bool(muted))
+        info = self._get_state() or {}
+        return (max(0, min(100, int(info.get('volume', 100)))), bool(info.get('muted')))
+
+    def _send_volume_update(self, vol=None, force=False):
+        """Send one lightweight onVolumeChanged event under the send lock."""
+        with self._send_lock:
+            if vol is None:
+                vol = self._read_live_volume()
+            with self._lock:
+                if not force and vol == self._sent_volume:
+                    return False
+                self._sent_volume = vol
+            return self.send_events([('onVolumeChanged', {'volume': vol[0], 'muted': vol[1]})])
+
+    def _has_tx_worker(self):
+        return self._tx_thread is not None and self._tx_thread.is_alive()
+
+    def request_report(self):
+        """Queue a coalesced playback state push without blocking the caller."""
+        if self._has_tx_worker():
+            with self._tx_cond:
+                self._pending_report = True
+                self._tx_cond.notify_all()
+            return True
+        return self.report_now_playing()
+
+    def _request_volume_snapshot(self):
+        """Respond to getVolume without blocking the receive loop."""
+        if self._has_tx_worker():
+            with self._tx_cond:
+                self._pending_force_volume = True
+                self._tx_cond.notify_all()
+            return True
+        return self._send_volume_update(force=True)
+
+    def notify_local_volume(self, volume, muted):
+        """Schedule a live-volume check after a local Kodi volume change."""
+        if not self.has_senders:
+            return
+        vol = (max(0, min(100, int(volume))), bool(muted))
+        with self._tx_cond:
+            now = self._clock()
+            if vol == self._sent_volume:
+                if self._pending_volume_at is not None and now >= self._remote_volume_until:
+                    self._pending_volume_at = None
+                return
+            self._pending_volume_at = max(now + LOCAL_VOLUME_DEBOUNCE, self._remote_volume_until)
+            self._tx_cond.notify_all()
+
+    def _handle_set_volume(self, data):
+        """Apply a remote setVolume command immediately without echoing stale volume."""
+        has_abs = data.get('volume') is not None
+        req_vol = None
+        if has_abs:
+            try:
+                req_vol = int(round(float(data['volume'])))
+            except (TypeError, ValueError):
+                has_abs = False
+        has_muted = data.get('muted') is not None
+        req_muted = _parse_bool_arg(data['muted']) if has_muted else False
+
+        with self._tx_cond:
+            now = self._clock()
+            self._remote_volume_until = now + REMOTE_VOLUME_HOLD
+            prev_vol = self._sent_volume
+
+        res = None
+        try:
+            res = self._on_command('setVolume', data)
+        except Exception as exc:
+            self._log('Lounge command setVolume failed: %s' % exc)
+
+        actual_vol = None
+        actual_muted = None
+        if isinstance(res, dict):
+            if 'volume' in res:
+                actual_vol = max(0, min(100, int(res['volume'])))
+            if 'muted' in res:
+                actual_muted = bool(res['muted'])
+        if actual_vol is None:
+            if has_abs:
+                actual_vol = max(0, min(100, req_vol))
+            else:
+                live_vol, live_muted = self._read_live_volume()
+                actual_vol = live_vol
+                if actual_muted is None:
+                    actual_muted = live_muted
+        if actual_muted is None:
+            if has_muted:
+                actual_muted = req_muted
+            elif prev_vol is not None:
+                actual_muted = prev_vol[1]
+            else:
+                actual_muted = False
+
+        actual = (actual_vol, actual_muted)
+        matched = has_abs and (actual_vol == req_vol) and ((not has_muted) or (actual_muted == req_muted))
+
+        with self._tx_cond:
+            now = self._clock()
+            self._remote_volume_until = now + REMOTE_VOLUME_HOLD
+            multi_sender = len(self.senders) > 1
+            if multi_sender or not matched:
+                self._pending_volume_at = now + REMOTE_VOLUME_DEBOUNCE
+                self._tx_cond.notify_all()
+            else:
+                # Sole sender already holds this exact level; suppress redundant echo.
+                self._sent_volume = actual
+                self._pending_volume_at = None
+
+    def drain_pending(self, now=None):
+        """Send due coalesced playback and volume reports. Return True if work ran."""
+        ran = False
+        while True:
+            ts = self._clock() if now is None else now
+            do_report = False
+            force_vol = False
+            check_vol = False
+            with self._tx_cond:
+                if self._pending_report:
+                    self._pending_report = False
+                    do_report = True
+                elif self._pending_force_volume:
+                    self._pending_force_volume = False
+                    force_vol = True
+                elif self._pending_volume_at is not None and ts >= self._pending_volume_at:
+                    self._pending_volume_at = None
+                    check_vol = True
+                else:
+                    break
+            try:
+                if do_report:
+                    self.report_now_playing()
+                    ran = True
+                elif force_vol:
+                    self._send_volume_update(force=True)
+                    ran = True
+                elif check_vol:
+                    self._send_volume_update(force=False)
+                    ran = True
+            except Exception as exc:
+                self._log('Lounge (%s) outbound sync failed: %s' % (self.theme, exc))
+        return ran
 
     def _update_senders(self, data):
         """Track connected remotes from a loungeStatus device list."""
@@ -562,9 +840,12 @@ class LoungeReceiver(object):
             self._cast = {}
         elif joined:
             # A new remote needs the full state, not only changes.
-            self._sent_nav = None
-            self._sent_volume = None
-            self.report_now_playing()
+            with self._tx_cond:
+                self._sent_nav = None
+                self._sent_volume = None
+                self._remote_volume_until = 0.0
+                self._pending_volume_at = None
+            self.request_report()
 
     def _handle_events(self, events):
         for seq, name, args in events:
@@ -580,15 +861,15 @@ class LoungeReceiver(object):
             elif name == 'loungeStatus':
                 self._update_senders(data)
             elif name == 'getNowPlaying':
-                self.report_now_playing()
+                self.request_report()
             elif name == 'getVolume':
-                info = self._get_state() or {}
-                volume = (int(info.get('volume', 100)), bool(info.get('muted')))
-                self._sent_volume = volume
-                self.send_events([('onVolumeChanged', {'volume': volume[0], 'muted': volume[1]})])
+                self._request_volume_snapshot()
+            elif name == 'setVolume':
+                self._log('Lounge (%s) command: setVolume' % self.theme)
+                self._handle_set_volume(data)
             elif name in (
                 'setPlaylist', 'addVideo', 'insertVideo', 'removeVideo',
-                'clearPlaylist', 'play', 'pause', 'seekTo', 'setVolume',
+                'clearPlaylist', 'play', 'pause', 'seekTo',
                 'next', 'previous', 'stopVideo', 'setAutoplayMode',
             ):
                 self._log('Lounge (%s) command: %s' % (self.theme, name))
@@ -603,22 +884,45 @@ class LoungeReceiver(object):
                         'list_id': str(data.get('listId') or ''),
                         'index': int(index) if index.isdigit() else 0,
                         'start_time': start_time,
-                        'since': time.time(),
+                        'since': self._clock(),
                         'started': False,
                     }
                     # Confirm the cast at once so the remote does not fall back to local playback.
-                    self.report_now_playing()
+                    self.request_report()
                 try:
                     self._on_command(name, data)
                 except Exception as exc:
                     self._log('Lounge command %s failed: %s' % (name, exc))
-                if name in ('setPlaylist', 'play', 'pause', 'seekTo', 'next', 'previous', 'setVolume'):
-                    self.report_now_playing()
+                if name in ('setPlaylist', 'play', 'pause', 'seekTo', 'next', 'previous'):
+                    self.request_report()
             else:
                 self._log('Lounge (%s) event not handled: %s' % (self.theme, name))
 
+    def _start_tx_worker(self):
+        self._stop.clear()
+        if self._tx_thread is None or not self._tx_thread.is_alive():
+            self._tx_thread = threading.Thread(target=self._tx_loop, name='ytm4k-lounge-tx', daemon=True)
+            self._tx_thread.start()
+
+    def _tx_loop(self):
+        while not self._stop.is_set():
+            self.drain_pending()
+            with self._tx_cond:
+                if self._stop.is_set():
+                    break
+                if self._pending_report or self._pending_force_volume:
+                    continue
+                if self._pending_volume_at is not None:
+                    wait = self._pending_volume_at - self._clock()
+                    if wait <= 0:
+                        continue
+                    self._tx_cond.wait(timeout=wait)
+                else:
+                    self._tx_cond.wait()
+
     def start(self):
         self._stop.clear()
+        self._start_tx_worker()
         self._thread = threading.Thread(target=self._run, name='ytm4k-lounge', daemon=True)
         self._thread.start()
 
@@ -648,9 +952,10 @@ class LoungeReceiver(object):
     def stop(self):
         self._stop.set()
         self.connected = False
-        with self._lock:
+        with self._tx_cond:
             stream = self._active_stream
             self._active_stream = None
+            self._tx_cond.notify_all()
         if stream is not None:
             try:
                 raw_sock = getattr(getattr(stream, 'fp', None), 'raw', None)
@@ -663,5 +968,9 @@ class LoungeReceiver(object):
                 stream.close()
             except Exception:
                 pass
+        if self._poster is not None:
+            self._poster.close()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        if self._tx_thread is not None and self._tx_thread.is_alive():
+            self._tx_thread.join(timeout=3.0)

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.4" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.5" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.1.4
+        <news>v0.1.5
+- Fix cast volume bouncing between phone and TV: apply setVolume directly without echoing stale volume back to the sole sender, debounce multi-remote and local Kodi volume updates, and handle delta and mute fields.
+- Cut cast command latency by moving outbound Lounge state posts off the receive thread onto a single serialized keep-alive sender.
+- Prevent Web-Cast volume and seek sliders from snapping back while a request is in flight.
+
+v0.1.4
 - Show real titles, artists and artwork for every track of a cast queue in Kodi, not only the playing track.
 - Start a cast track at the position the phone was playing.
 - Report real next/previous availability, volume and mute changes to the phone, and report loading until Kodi knows the track length.
