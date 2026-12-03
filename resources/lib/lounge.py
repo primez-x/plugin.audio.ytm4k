@@ -57,8 +57,7 @@ STATE_STOPPED = 4
 # overrides the reported Kodi state.
 CAST_LOAD_TIMEOUT = 45.0
 
-# Screen identity reported to remotes. DIAL additionalData is unsupported, so
-# remotes pair through the DIAL launch pairingCode.
+# Screen identity reported to remotes in loungeStatus.
 DEVICE_INFO = json.dumps({
     'brand': 'YTM4K',
     'model': 'Kodi',
@@ -67,7 +66,6 @@ DEVICE_INFO = json.dumps({
     'osVersion': '',
     'chipset': '',
     'clientName': 'TVHTML5',
-    'dialAdditionalDataSupportLevel': 'unsupported',
     'mdxDialServerType': 'MDX_DIAL_SERVER_TYPE_UNKNOWN',
 }, separators=(',', ':'))
 

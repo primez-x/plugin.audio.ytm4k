@@ -96,6 +96,7 @@ class WebCastServer(object):
         # Lounge receivers keyed by client theme ('cl' YouTube, 'm' YouTube Music).
         self.lounges = dict(lounges or {})
         self._dial_launch_until = 0.0
+        self._dial_theme = 'cl'
         self.discovery = discovery
         self.qr_module = qr_module
         self.bind_address = bind_address
@@ -331,7 +332,8 @@ class WebCastServer(object):
                     return
 
                 if path in ('/dial/apps/YouTube', '/dial/apps/YouTube/'):
-                    xml = dial.youtube_app_xml(state=outer.dial_state())
+                    state, screen_id = outer.dial_status()
+                    xml = dial.youtube_app_xml(state=state, screen_id=screen_id)
                     self._send_bytes(200, 'application/xml; charset=utf-8', xml)
                     return
 
@@ -426,15 +428,18 @@ class WebCastServer(object):
                         self._send_bytes(400, 'text/plain', str(exc))
                         return
                     launch = dial.parse_launch_payload(raw)
-                    theme = launch['theme'] or 'cl'
+                    # topic=music launches come from YouTube Music, which joins the
+                    # Lounge with theme 'm' even when the launch says theme=cl.
+                    theme = 'm' if launch['topic'] == 'music' else (launch['theme'] or 'cl')
                     recv = outer.lounges.get(theme)
-                    outer._log('DIAL launch from %s: theme=%s pairingCode=%s' % (
-                        self.client_address[0], theme, 'yes' if launch['pairing_code'] else 'no'))
+                    outer._log('DIAL launch from %s: theme=%s topic=%s -> screen %s, pairingCode=%s' % (
+                        self.client_address[0], launch['theme'] or '-', launch['topic'] or '-', theme,
+                        'yes' if launch['pairing_code'] else 'no'))
                     if recv is None:
                         outer._log('DIAL launch rejected: no Lounge receiver for theme %s' % theme)
                         self._send_bytes(503, 'text/plain', b'')
                         return
-                    status = 200 if outer.dial_state() == 'running' else 201
+                    status = 200 if outer.dial_status()[0] == 'running' else 201
                     if launch['pairing_code']:
                         try:
                             recv.register_dial_pairing_code(launch['pairing_code'])
@@ -442,6 +447,7 @@ class WebCastServer(object):
                             outer._log('DIAL pairing failed: %s' % exc)
                             self._send_bytes(503, 'text/plain', b'')
                             return
+                    outer._dial_theme = theme
                     outer._dial_launch_until = time.time() + DIAL_LAUNCH_GRACE
                     try:
                         if launch['video_id'] and valid_video_id(launch['video_id']):
@@ -576,13 +582,24 @@ class WebCastServer(object):
 
         return ReusableThreadingHTTPServer((bind_address, port), Handler)
 
-    def dial_state(self):
-        """Return the DIAL YouTube app state: 'running' only during a cast session."""
-        if time.time() < self._dial_launch_until:
-            return 'running'
-        if any(recv.has_senders for recv in self.lounges.values()):
-            return 'running'
-        return 'stopped'
+    def dial_status(self):
+        """Return (state, screen_id) for the DIAL YouTube app.
+
+        The app is 'running' only during a launch grace period or while a remote
+        is connected. The screenId belongs to the screen with connected remotes,
+        else to the screen of the last launch.
+        """
+        active = [recv for recv in self.lounges.values() if recv.has_senders]
+        if not active and time.time() >= self._dial_launch_until:
+            return 'stopped', ''
+        recv = active[0] if active else self.lounges.get(self._dial_theme)
+        screen_id = ''
+        if recv is not None:
+            try:
+                screen_id = recv.ensure_screen_id()
+            except Exception as exc:
+                self._log('DIAL screenId unavailable: %s' % exc)
+        return 'running', screen_id
 
     def notify_status_change(self):
         with self._sse_lock:

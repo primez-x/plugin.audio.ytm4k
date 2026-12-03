@@ -32,6 +32,9 @@ class DialAndLoungeTest(unittest.TestCase):
         self.assertIn('<state>running</state>', app)
         self.assertIn('<link rel="run" href="run"/>', app)
         self.assertNotIn('additionalData', app)
+        launched = dial.youtube_app_xml(state='running', screen_id='screen-abc')
+        self.assertIn('<screenId>screen-abc</screenId>', launched)
+        self.assertNotIn('screenId', dial.youtube_app_xml(state='stopped', screen_id='screen-abc'))
         self.assertTrue(dial.is_dial_msearch(
             b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n'
         ))

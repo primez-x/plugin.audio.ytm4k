@@ -46,15 +46,25 @@ def device_description_xml(friendly_name, device_uuid, base_url):
     )
 
 
-def youtube_app_xml(state='stopped', allow_stop=True):
+def youtube_app_xml(state='stopped', screen_id='', allow_stop=True):
     """Return DIAL /dial/apps/YouTube status XML.
 
     Senders show "Playing YouTube" for a running app, so report 'running' only
-    while a cast session is active. No additionalData screenId is sent:
-    senders always pair through the launch POST pairingCode and theme.
+    while a cast session is active. After a launch POST, the YouTube Music iOS
+    app polls this status until additionalData carries the Lounge screenId,
+    then joins that screen.
     """
     safe_state = state if state in ('running', 'stopped') else 'stopped'
-    link = '  <link rel="run" href="run"/>\n' if safe_state == 'running' else ''
+    link = ''
+    additional = ''
+    if safe_state == 'running':
+        link = '  <link rel="run" href="run"/>\n'
+        if screen_id:
+            additional = (
+                '  <additionalData>\n'
+                '    <screenId>%s</screenId>\n'
+                '  </additionalData>\n' % escape(str(screen_id))
+            )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<service xmlns="%s" dialVer="2.1">\n'
@@ -62,15 +72,17 @@ def youtube_app_xml(state='stopped', allow_stop=True):
         '  <options allowStop="%s"/>\n'
         '  <state>%s</state>\n'
         '%s'
+        '%s'
         '</service>\n'
-        % (DIAL_NS, 'true' if allow_stop else 'false', safe_state, link)
+        % (DIAL_NS, 'true' if allow_stop else 'false', safe_state, link, additional)
     )
 
 
 def parse_launch_payload(raw_body):
-    """Parse POST /dial/apps/YouTube form body (pairingCode, v, list, theme).
+    """Parse POST /dial/apps/YouTube form body (pairingCode, v, list, theme, topic).
 
-    theme is 'cl' for the YouTube app and 'm' for the YouTube Music app.
+    The YouTube Music iOS app sends theme=cl with topic=music, then joins the
+    Lounge with the YouTube Music theme 'm'.
     """
     if isinstance(raw_body, bytes):
         raw_body = raw_body.decode('utf-8', errors='replace')
@@ -80,6 +92,7 @@ def parse_launch_payload(raw_body):
         'video_id': (parsed.get('v') or [''])[0],
         'playlist_id': (parsed.get('list') or [''])[0],
         'theme': (parsed.get('theme') or [''])[0],
+        'topic': (parsed.get('topic') or [''])[0],
     }
 
 
