@@ -266,14 +266,22 @@ class YTMController(object):
     def get_queue(self):
         return kodi_bridge.get_queue_items(self.xbmc, playback_mode=self.playback_mode())
 
+    def tracks_for_ids(self, video_ids):
+        """Return normalized tracks with full metadata, in the order of video_ids."""
+        try:
+            found = self.client.get_tracks(video_ids)
+        except Exception as exc:
+            self._log('Track metadata lookup failed: %s' % exc)
+            found = {}
+        return [found.get(v) or normalize_track({'video_id': v, 'title': v}) for v in video_ids]
+
     def play_video_id(self, video_id, mode_override=''):
         if not valid_video_id(video_id):
             raise ValueError('Invalid video_id')
-        track = normalize_track({'video_id': video_id, 'title': video_id})
         ok = kodi_bridge.play_tracks_fast(
             self.xbmc,
             self.xbmcgui,
-            [track],
+            self.tracks_for_ids([video_id]),
             start_index=0,
             playback_mode=self.playback_mode(),
             mode_override=mode_override,
@@ -336,7 +344,10 @@ class YTMController(object):
         elif isinstance(data.get('track'), dict):
             tracks = [data['track']]
         elif valid_video_id(str(data.get('video_id') or '')):
-            tracks = [{'video_id': data['video_id'], 'title': data.get('title') or data['video_id']}]
+            if data.get('title'):
+                tracks = [{'video_id': data['video_id'], 'title': data['title']}]
+            else:
+                tracks = self.tracks_for_ids([data['video_id']])
         count = kodi_bridge.queue_tracks(
             self.xbmc,
             self.xbmcgui,
@@ -447,9 +458,9 @@ class YTMController(object):
             if vids_raw:
                 vid_list = [v.strip() for v in vids_raw.split(',') if valid_video_id(v.strip())]
                 if vid_list:
-                    tracks = [{'video_id': v, 'title': v} for v in vid_list]
                     kodi_bridge.play_tracks_fast(
-                        self.xbmc, self.xbmcgui, tracks, start_index=start_idx, playback_mode=self.playback_mode()
+                        self.xbmc, self.xbmcgui, self.tracks_for_ids(vid_list),
+                        start_index=start_idx, playback_mode=self.playback_mode()
                     )
                     return
             if valid_video_id(vid):

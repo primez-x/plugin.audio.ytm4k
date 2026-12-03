@@ -63,6 +63,7 @@ def get_playback_state(xbmc_mod, home_win=None):
     playerid, ptype = get_active_player(xbmc_mod)
     volume_info = jsonrpc(xbmc_mod, 'Application.GetProperties', {'properties': ['volume', 'muted']}) or {}
     volume = int(volume_info.get('volume', 80)) if isinstance(volume_info, dict) else 80
+    muted = bool(volume_info.get('muted')) if isinstance(volume_info, dict) else False
 
     base = {
         'playing': False,
@@ -73,6 +74,7 @@ def get_playback_state(xbmc_mod, home_win=None):
         'duration': 0.0,
         'queue_index': 0,
         'volume': volume,
+        'muted': muted,
         'video_id': home_win.getProperty('YTM4K.CurrentTrackId') if home_win else '',
         'title': home_win.getProperty('YTM4K.CurrentTrackTitle') if home_win else '',
         'artist': home_win.getProperty('YTM4K.CurrentTrackArtist') if home_win else '',

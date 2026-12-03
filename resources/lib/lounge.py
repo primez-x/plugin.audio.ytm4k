@@ -189,6 +189,9 @@ class LoungeReceiver(object):
         self.senders = {}
         self._cast = {}
         self._cpn = ('', '')
+        # Last navigation and volume values sent, so remotes only get changes.
+        self._sent_nav = None
+        self._sent_volume = None
 
     def _ensure_device_id(self):
         key = 'lounge_device_id' + self._kv_suffix
@@ -461,11 +464,16 @@ class LoungeReceiver(object):
                     'list_id': cast.get('list_id', ''), 'index': cast.get('index', 0),
                 }
         if kodi_active:
+            duration = float(info.get('duration') or 0.0)
+            if duration <= 0:
+                state = STATE_LOADING
+            else:
+                state = STATE_PAUSED if info.get('paused') else STATE_PLAYING
             return {
                 'video_id': kodi_vid,
-                'state': STATE_PAUSED if info.get('paused') else STATE_PLAYING,
+                'state': state,
                 'position': float(info.get('position') or 0.0),
-                'duration': float(info.get('duration') or 0.0),
+                'duration': duration,
                 'list_id': cast.get('list_id', '') if cast else '',
                 'index': int(info.get('queue_index') or 0),
             }
@@ -476,36 +484,62 @@ class LoungeReceiver(object):
             }
         return None
 
+    def _seek_to_cast_start(self, player):
+        """Start a cast track at the position the remote was playing, once Kodi knows the duration."""
+        cast = self._cast
+        if not cast or not cast.get('started') or cast.get('seeked') or player['state'] == STATE_LOADING:
+            return
+        cast['seeked'] = True
+        start = cast.get('start_time', 0.0)
+        if player['video_id'] == cast['video_id'] and 1.0 < start < player['duration'] and player['position'] < start - 1.0:
+            try:
+                self._on_command('seekTo', {'newTime': start})
+                player['position'] = start
+            except Exception as exc:
+                self._log('Lounge (%s) start seek failed: %s' % (self.theme, exc))
+
     def report_now_playing(self, state=None):
-        """Push the current player state to connected YouTube remotes."""
-        info = state if state is not None else self._get_state()
+        """Push the current player state to connected YouTube remotes.
+
+        Sends nowPlaying and onStateChange, plus onHasPreviousNextChanged and
+        onVolumeChanged when those values changed since the last report.
+        """
+        info = (state if state is not None else self._get_state()) or {}
         player = self.player_state(info)
         if player is None:
-            return self.send_events([
+            events = [
                 ('nowPlaying', {}),
                 ('onStateChange', {'state': STATE_IDLE, 'currentTime': 0, 'duration': 0,
                                    'loadedTime': 0, 'seekableStartTime': 0, 'seekableEndTime': 0}),
-            ])
-        duration = '%.3f' % player['duration']
-        position = '%.3f' % player['position']
-        loaded = duration if player['state'] in (STATE_PLAYING, STATE_PAUSED, STATE_LOADING) else '0'
-        cpn = self._cpn_for(player['video_id'])
-        timing = {
-            'currentTime': position,
-            'duration': duration,
-            'loadedTime': loaded,
-            'seekableStartTime': '0',
-            'seekableEndTime': duration,
-            'cpn': cpn,
-        }
-        now_playing = dict(timing, videoId=player['video_id'], state=player['state'])
-        if player['list_id']:
-            now_playing['listId'] = player['list_id']
-            now_playing['currentIndex'] = player['index']
-        return self.send_events([
-            ('nowPlaying', now_playing),
-            ('onStateChange', dict(timing, state=player['state'])),
-        ])
+            ]
+        else:
+            self._seek_to_cast_start(player)
+            duration = '%.3f' % player['duration']
+            position = '%.3f' % player['position']
+            loaded = duration if player['state'] in (STATE_PLAYING, STATE_PAUSED, STATE_LOADING) else '0'
+            timing = {
+                'currentTime': position,
+                'duration': duration,
+                'loadedTime': loaded,
+                'seekableStartTime': '0',
+                'seekableEndTime': duration,
+                'cpn': self._cpn_for(player['video_id']),
+            }
+            now_playing = dict(timing, videoId=player['video_id'], state=player['state'])
+            if player['list_id']:
+                now_playing['listId'] = player['list_id']
+                now_playing['currentIndex'] = player['index']
+            events = [('nowPlaying', now_playing), ('onStateChange', dict(timing, state=player['state']))]
+        nav = (bool(info.get('has_previous')), bool(info.get('has_next')))
+        if nav != self._sent_nav:
+            self._sent_nav = nav
+            events.append(('onHasPreviousNextChanged', {'hasPrevious': nav[0], 'hasNext': nav[1]}))
+        if 'volume' in info:
+            volume = (int(info['volume']), bool(info.get('muted')))
+            if volume != self._sent_volume:
+                self._sent_volume = volume
+                events.append(('onVolumeChanged', {'volume': volume[0], 'muted': volume[1]}))
+        return self.send_events(events)
 
     def _update_senders(self, data):
         """Track connected remotes from a loungeStatus device list."""
@@ -527,7 +561,9 @@ class LoungeReceiver(object):
         if not senders:
             self._cast = {}
         elif joined:
-            self.send_events([('onHasPreviousNextChanged', {'hasPrevious': 'true', 'hasNext': 'true'})])
+            # A new remote needs the full state, not only changes.
+            self._sent_nav = None
+            self._sent_volume = None
             self.report_now_playing()
 
     def _handle_events(self, events):
@@ -547,7 +583,9 @@ class LoungeReceiver(object):
                 self.report_now_playing()
             elif name == 'getVolume':
                 info = self._get_state() or {}
-                self.send_events([('onVolumeChanged', {'volume': int(info.get('volume', 100)), 'muted': 'false'})])
+                volume = (int(info.get('volume', 100)), bool(info.get('muted')))
+                self._sent_volume = volume
+                self.send_events([('onVolumeChanged', {'volume': volume[0], 'muted': volume[1]})])
             elif name in (
                 'setPlaylist', 'addVideo', 'insertVideo', 'removeVideo',
                 'clearPlaylist', 'play', 'pause', 'seekTo', 'setVolume',
@@ -574,7 +612,7 @@ class LoungeReceiver(object):
                     self._on_command(name, data)
                 except Exception as exc:
                     self._log('Lounge command %s failed: %s' % (name, exc))
-                if name in ('setPlaylist', 'play', 'pause', 'seekTo', 'next', 'previous'):
+                if name in ('setPlaylist', 'play', 'pause', 'seekTo', 'next', 'previous', 'setVolume'):
                     self.report_now_playing()
             else:
                 self._log('Lounge (%s) event not handled: %s' % (self.theme, name))

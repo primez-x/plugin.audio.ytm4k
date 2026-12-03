@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.3" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.4" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,13 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.1.3
+        <news>v0.1.4
+- Show real titles, artists and artwork for every track of a cast queue in Kodi, not only the playing track.
+- Start a cast track at the position the phone was playing.
+- Report real next/previous availability, volume and mute changes to the phone, and report loading until Kodi knows the track length.
+- Tell the phone that playback stopped when Kodi switches to other content.
+
+v0.1.3
 - Fix casting from the YouTube Music iOS app: launches marked topic=music join the YouTube Music Lounge screen, and a running cast reports its Lounge screenId over DIAL so the phone can join.
 - Show the real title, artist, album and artwork for cast tracks instead of the video ID.
 

@@ -358,22 +358,8 @@ class YTMPlugin(object):
         title = params.get('title') or video_id
         artist = params.get('artist') or ''
         album = params.get('album') or ''
-        thumb = params.get('thumb') or ''
+        thumb = params.get('thumb') or ('https://i.ytimg.com/vi/%s/hqdefault.jpg' % video_id)
         duration = int(params['duration']) if str(params.get('duration') or '').isdigit() else 0
-        if title == video_id:
-            # Cast queues from the YouTube apps carry only video IDs; the radio seed is the track itself.
-            try:
-                seed = (self.client.get_radio(video_id, limit=1) or [{}])[0]
-            except Exception as exc:
-                self._log('Track metadata lookup failed for %s: %s' % (video_id, exc), self.xbmc.LOGWARNING)
-                seed = {}
-            if seed.get('video_id') == video_id:
-                title = seed.get('title') or title
-                artist = seed.get('artist') or artist
-                album = seed.get('album') or album
-                thumb = seed.get('thumbnail') or thumb
-                duration = int(seed.get('duration') or duration)
-        thumb = thumb or ('https://i.ytimg.com/vi/%s/hqdefault.jpg' % video_id)
         mode = normalize_playback_mode(params.get('mode') or self._get_setting('playback_mode', 'audio_only'))
 
         resolved_vid, want_video = self._resolve_video_id_for_mode(video_id, title, artist, mode)

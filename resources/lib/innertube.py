@@ -1065,6 +1065,22 @@ class YTMClient(object):
                         return tracks
         return tracks
 
+    def get_tracks(self, video_ids):
+        """Return {video_id: track} with full metadata for a list of video IDs.
+
+        Uses the YouTube Music queue endpoint, which resolves up to 100 IDs per call.
+        IDs YouTube does not return are missing from the result.
+        """
+        ids = [v for v in video_ids if models.valid_video_id(v)]
+        found = {}
+        for start in range(0, len(ids), 100):
+            data = self._post('web_remix', 'music/get_queue', {'videoIds': ids[start:start + 100]})
+            for raw in _items(data):
+                if raw['kind'] == 'track':
+                    track = _track(raw)
+                    found.setdefault(track['video_id'], track)
+        return found
+
     def find_official_music_video(self, title, artist, audio_video_id=''):
         """Return the video ID of the song's official music video, or None."""
         title = str(title or '').strip()

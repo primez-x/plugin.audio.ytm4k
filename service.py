@@ -49,7 +49,7 @@ ADDON_ID = 'plugin.audio.ytm4k'
 SAVE_INTERVAL = 30.0
 PREBUFFER_LEAD_SEC = 25.0
 AUTOPLAY_LEAD_SEC = 15.0
-# Seconds with nothing playing before remotes are told that playback stopped,
+# Seconds without a YTM4K stream before remotes are told that playback stopped,
 # so the short gap between queued tracks does not flash a stopped state.
 LOUNGE_IDLE_TICKS = 3
 
@@ -228,7 +228,7 @@ class YTMService(object):
                     theme=theme,
                     screen_name=room_name,
                     on_command=self.ctrl.handle_lounge_command,
-                    get_state=self.ctrl.get_status,
+                    get_state=self._lounge_state,
                     log=self._log,
                 )
                 for theme in lounge.THEMES
@@ -335,10 +335,27 @@ class YTMService(object):
                 self._log('Autoplay radio failed: %s' % exc, self.xbmc.LOGWARNING)
         self._spawn(worker, 'ytm4k-autoplay')
 
-    def _push_lounge_state_async(self, state):
+    def _lounge_state(self):
+        """Playback state for Lounge remotes: Kodi's state only while a YTM4K stream plays."""
+        state = kodi_bridge.get_playback_state(self.xbmc, self.home)
+        try:
+            player = self.xbmc.Player()
+            playing_file = player.getPlayingFile() if player.isPlaying() else ''
+        except RuntimeError:
+            playing_file = ''
+        if not playing_file or playing_file != (self.home.getProperty('YTM4K.StreamUrl') or ''):
+            return {'playing': False, 'volume': state['volume'], 'muted': state['muted']}
+        index = int(state.get('queue_index') or 0)
+        state['has_previous'] = index > 0
+        # Autoplay radio appends a next track when the queue runs out.
+        state['has_next'] = self._setting_bool('autoplay_radio', True) or bool(
+            kodi_bridge.get_next_queue_item(self.xbmc, index, playback_mode=self.ctrl.playback_mode()))
+        return state
+
+    def _push_lounge_state_async(self):
         for recv in self.lounge_receivers.values():
             if recv.has_senders:
-                self._spawn(lambda r=recv: r.report_now_playing(state), 'ytm4k-lounge-push')
+                self._spawn(recv.report_now_playing, 'ytm4k-lounge-push')
 
     def tick(self, player, now=None):
         """One 1-second service iteration (non-blocking)."""
@@ -377,11 +394,11 @@ class YTMService(object):
                     self.http_server.notify_status_change()
 
         if not is_ytm:
-            self._lounge_idle_ticks = self._lounge_idle_ticks + 1 if not playing_file else 0
+            self._lounge_idle_ticks += 1
             if self._last_lounge_sig is not None and self._lounge_idle_ticks >= LOUNGE_IDLE_TICKS:
-                # YTM4K playback ended: tell connected remotes once.
+                # YTM4K playback ended or Kodi plays other content: tell connected remotes once.
                 self._last_lounge_sig = None
-                self._push_lounge_state_async(None)
+                self._push_lounge_state_async()
             return
         self._lounge_idle_ticks = 0
 
@@ -431,10 +448,10 @@ class YTMService(object):
             self._autoplayed_for = current_id
             self._append_autoplay_async(current_id, mode)
 
-        sig = (current_id, state.get('paused'), int(pos // 5))
+        sig = (current_id, state.get('paused'), int(pos // 5), state.get('volume'), state.get('muted'))
         if sig != self._last_lounge_sig:
             self._last_lounge_sig = sig
-            self._push_lounge_state_async(state)
+            self._push_lounge_state_async()
 
         # Gate SponsorBlock skipping and resume-position saves on steady forward progress.
         prev, self._prev_sample = self._prev_sample, pos
