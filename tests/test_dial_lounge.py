@@ -25,8 +25,13 @@ class DialAndLoungeTest(unittest.TestCase):
         dd = dial.device_description_xml('Living <Room> & TV', 'uuid-1234', 'http://192.168.0.31:8765/')
         root = ElementTree.fromstring(dd)
         self.assertTrue(root.tag.endswith('root'))
-        app = dial.youtube_app_xml(screen_id='screen-abc', state='running')
-        self.assertIn('<screenId>screen-abc</screenId>', app)
+        idle = dial.youtube_app_xml()
+        self.assertIn('<state>stopped</state>', idle)
+        self.assertNotIn('<link', idle)
+        app = dial.youtube_app_xml(state='running')
+        self.assertIn('<state>running</state>', app)
+        self.assertIn('<link rel="run" href="run"/>', app)
+        self.assertNotIn('additionalData', app)
         self.assertTrue(dial.is_dial_msearch(
             b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n'
         ))

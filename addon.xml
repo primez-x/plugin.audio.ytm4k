@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.1" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.2" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.1.1
+        <news>v0.1.2
+- Fix casting from the YouTube Music app: run a separate YouTube Music Lounge screen, because YouTube disconnects a YouTube Music remote from a YouTube screen.
+- Confirm a cast to the phone at once as loading, then report playing, paused and stopped, so the phone no longer falls back to local playback.
+- Report the DIAL YouTube app as running only during a cast session, so idle boxes no longer show "Playing YouTube".
+
+v0.1.1
 - Clean filtered search labels and Kodi content types for skin global search widgets (songs, artists, albums, playlists, music videos).
 - Return an empty directory for filtered search calls with an empty query while keeping interactive search history for unfiltered search.
 - Include local favorites in Liked Songs when signed out and merge local favorites without duplicates when signed in.

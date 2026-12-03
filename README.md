@@ -11,7 +11,7 @@ Self-contained YouTube Music add-on for Kodi combining signed-out and Google TV 
   - **Music video when available / Always video**: Resolves official music videos and builds static DASH manifests for `inputstream.adaptive` (VP9 up to 4K60, HDR10 when enabled, H.264 fallback, MP4 AAC audio, no AV1) with SponsorBlock `music_offtopic` skipping.
   - **On-the-fly toggle**: Switch between Audio and Music Video from Kodi or the Web-Cast remote.
 - **Web-Cast Remote & Serverless LAN Room Switcher**: Embedded mobile-first web app served directly from Kodi (`http://<kodi-ip>:8765/`) with library browse/search, live queue editing, transport/volume/scrubbing, synced lyrics (LRCLIB), URL casting, and automatic UDP discovery of other YTM4K Kodi rooms on the same network.
-- **Native Mobile Casting (DIAL + YouTube Lounge)**: Advertises Kodi over SSDP/DIAL and generates 12-digit "Link with TV code" pairing codes for casting directly from the official YouTube phone app and desktop browser.
+- **Native Mobile Casting (DIAL + YouTube Lounge)**: Advertises Kodi over SSDP/DIAL for casting directly from the official YouTube and YouTube Music phone apps and desktop browsers, and generates 12-digit "Link with TV code" pairing codes for the YouTube app.
 
 ## Fixed Plugin Routes (Widgets & Skin Hubs)
 

@@ -49,6 +49,9 @@ ADDON_ID = 'plugin.audio.ytm4k'
 SAVE_INTERVAL = 30.0
 PREBUFFER_LEAD_SEC = 25.0
 AUTOPLAY_LEAD_SEC = 15.0
+# Seconds with nothing playing before remotes are told that playback stopped,
+# so the short gap between queued tracks does not flash a stopped state.
+LOUNGE_IDLE_TICKS = 3
 
 
 class YTMService(object):
@@ -102,7 +105,7 @@ class YTMService(object):
         self.proxy = None
         self.http_server = None
         self.peer_discovery = None
-        self.lounge_receiver = None
+        self.lounge_receivers = {}
         self.ssdp_responder = None
 
         self._lock = threading.Lock()
@@ -119,6 +122,7 @@ class YTMService(object):
         self._prebuffered_for = ''
         self._autoplayed_for = ''
         self._last_lounge_sig = None
+        self._lounge_idle_ticks = 0
 
     def _migrate_gui_secret(self):
         cid = self._setting('oauth_client_id', '')
@@ -217,13 +221,18 @@ class YTMService(object):
         port = int(raw_port) if str(raw_port).isdigit() else 8765
 
         if self._setting_bool('lounge_enabled', True):
-            self.lounge_receiver = lounge.LoungeReceiver(
-                self.store,
-                screen_name=room_name,
-                on_command=self.ctrl.handle_lounge_command,
-                get_state=self.ctrl.get_status,
-                log=self._log,
-            )
+            # One screen per client theme: YouTube ('cl') and YouTube Music ('m').
+            self.lounge_receivers = {
+                theme: lounge.LoungeReceiver(
+                    self.store,
+                    theme=theme,
+                    screen_name=room_name,
+                    on_command=self.ctrl.handle_lounge_command,
+                    get_state=self.ctrl.get_status,
+                    log=self._log,
+                )
+                for theme in lounge.THEMES
+            }
 
         web_dir = os.path.join(self.addon_path, 'resources', 'web')
         lan_active = lan_requested
@@ -233,7 +242,7 @@ class YTMService(object):
                 web_dir=web_dir,
                 manifest_store=self.manifests,
                 audio_proxy=self.proxy,
-                lounge=self.lounge_receiver,
+                lounges=self.lounge_receivers,
                 discovery=None,
                 qr_module=qr,
                 bind_address=bind_addr,
@@ -254,7 +263,7 @@ class YTMService(object):
                 web_dir=web_dir,
                 manifest_store=self.manifests,
                 audio_proxy=self.proxy,
-                lounge=self.lounge_receiver,
+                lounges=self.lounge_receivers,
                 discovery=None,
                 qr_module=qr,
                 bind_address='127.0.0.1',
@@ -279,8 +288,8 @@ class YTMService(object):
             except OSError as exc:
                 self._log('LAN peer discovery disabled: %s' % exc, self.xbmc.LOGWARNING)
 
-        if self.lounge_receiver is not None:
-            self.lounge_receiver.start()
+        for recv in self.lounge_receivers.values():
+            recv.start()
 
         if lan_active and self._setting_bool('dial_enabled', True):
             loc_url = 'http://%s:%d/dial/dd.xml' % (discovery.get_local_ip(), self.http_server.port)
@@ -327,10 +336,9 @@ class YTMService(object):
         self._spawn(worker, 'ytm4k-autoplay')
 
     def _push_lounge_state_async(self, state):
-        recv = self.lounge_receiver
-        if recv is None or not recv.connected:
-            return
-        self._spawn(lambda: recv.report_now_playing(state), 'ytm4k-lounge-push')
+        for recv in self.lounge_receivers.values():
+            if recv.has_senders:
+                self._spawn(lambda r=recv: r.report_now_playing(state), 'ytm4k-lounge-push')
 
     def tick(self, player, now=None):
         """One 1-second service iteration (non-blocking)."""
@@ -369,7 +377,13 @@ class YTMService(object):
                     self.http_server.notify_status_change()
 
         if not is_ytm:
+            self._lounge_idle_ticks = self._lounge_idle_ticks + 1 if not playing_file else 0
+            if self._last_lounge_sig is not None and self._lounge_idle_ticks >= LOUNGE_IDLE_TICKS:
+                # YTM4K playback ended: tell connected remotes once.
+                self._last_lounge_sig = None
+                self._push_lounge_state_async(None)
             return
+        self._lounge_idle_ticks = 0
 
         try:
             pos = float(player.getTime())
@@ -417,11 +431,10 @@ class YTMService(object):
             self._autoplayed_for = current_id
             self._append_autoplay_async(current_id, mode)
 
-        if self.lounge_receiver is not None and self.lounge_receiver.connected:
-            sig = (current_id, state.get('paused'), int(pos // 5))
-            if sig != self._last_lounge_sig:
-                self._last_lounge_sig = sig
-                self._push_lounge_state_async(state)
+        sig = (current_id, state.get('paused'), int(pos // 5))
+        if sig != self._last_lounge_sig:
+            self._last_lounge_sig = sig
+            self._push_lounge_state_async(state)
 
         # Gate SponsorBlock skipping and resume-position saves on steady forward progress.
         prev, self._prev_sample = self._prev_sample, pos
@@ -467,9 +480,9 @@ class YTMService(object):
         if self.ssdp_responder is not None:
             self.ssdp_responder.stop()
             self.ssdp_responder = None
-        if self.lounge_receiver is not None:
-            self.lounge_receiver.stop()
-            self.lounge_receiver = None
+        for recv in self.lounge_receivers.values():
+            recv.stop()
+        self.lounge_receivers = {}
         if self.peer_discovery is not None:
             self.peer_discovery.stop()
             self.peer_discovery = None
@@ -495,8 +508,8 @@ class YTMService(object):
                     service_self.http_server.room_name = room
                 if service_self.peer_discovery is not None:
                     service_self.peer_discovery.room_name = room
-                if service_self.lounge_receiver is not None:
-                    service_self.lounge_receiver.screen_name = room
+                for recv in service_self.lounge_receivers.values():
+                    recv.screen_name = room
                 if service_self._network_snapshot() != service_self._net_snapshot:
                     service_self._restart_needed.set()
 

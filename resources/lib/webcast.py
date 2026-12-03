@@ -26,6 +26,7 @@ import os
 import re
 import socket
 import threading
+import time
 from urllib.parse import parse_qs, urlparse
 
 import dial
@@ -40,6 +41,8 @@ from models import (
 
 MAX_POST_BYTES = 256 * 1024
 SOCKET_TIMEOUT = 30.0
+# After a DIAL launch the app reports 'running' while the remote joins the Lounge session.
+DIAL_LAUNCH_GRACE = 60.0
 _HOST_RE = re.compile(r'^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?\Z')
 
 
@@ -76,7 +79,7 @@ class WebCastServer(object):
         web_dir,
         manifest_store=None,
         audio_proxy=None,
-        lounge=None,
+        lounges=None,
         discovery=None,
         qr_module=None,
         bind_address='0.0.0.0',
@@ -90,7 +93,9 @@ class WebCastServer(object):
         self.web_dir = str(web_dir)
         self.manifest_store = manifest_store
         self.audio_proxy = audio_proxy
-        self.lounge = lounge
+        # Lounge receivers keyed by client theme ('cl' YouTube, 'm' YouTube Music).
+        self.lounges = dict(lounges or {})
+        self._dial_launch_until = 0.0
         self.discovery = discovery
         self.qr_module = qr_module
         self.bind_address = bind_address
@@ -326,13 +331,7 @@ class WebCastServer(object):
                     return
 
                 if path in ('/dial/apps/YouTube', '/dial/apps/YouTube/'):
-                    screen_id = ''
-                    if outer.lounge is not None:
-                        try:
-                            screen_id = outer.lounge.ensure_screen_id()
-                        except Exception:
-                            screen_id = outer.lounge.screen_id or ''
-                    xml = dial.youtube_app_xml(screen_id=screen_id, state='running')
+                    xml = dial.youtube_app_xml(state=outer.dial_state())
                     self._send_bytes(200, 'application/xml; charset=utf-8', xml)
                     return
 
@@ -392,11 +391,13 @@ class WebCastServer(object):
                             ),
                         )
                     elif path == '/api/lounge/code':
-                        if outer.lounge is None:
+                        # "Link with TV code" exists only in the YouTube app.
+                        recv = outer.lounges.get('cl')
+                        if recv is None:
                             self._send_json(503, {'error': 'Lounge receiver disabled'})
                         else:
-                            code = outer.lounge.get_pairing_code(force=qs.get('refresh') == '1')
-                            self._send_json(200, {'code': code, 'screen_id': outer.lounge.screen_id})
+                            code = recv.get_pairing_code(force=qs.get('refresh') == '1')
+                            self._send_json(200, {'code': code, 'screen_id': recv.screen_id})
                     elif path == '/api/setup/status':
                         self._send_json(200, outer.controller.get_setup_status())
                     else:
@@ -425,11 +426,23 @@ class WebCastServer(object):
                         self._send_bytes(400, 'text/plain', str(exc))
                         return
                     launch = dial.parse_launch_payload(raw)
-                    if launch['pairing_code'] and outer.lounge is not None:
+                    theme = launch['theme'] or 'cl'
+                    recv = outer.lounges.get(theme)
+                    outer._log('DIAL launch from %s: theme=%s pairingCode=%s' % (
+                        self.client_address[0], theme, 'yes' if launch['pairing_code'] else 'no'))
+                    if recv is None:
+                        outer._log('DIAL launch rejected: no Lounge receiver for theme %s' % theme)
+                        self._send_bytes(503, 'text/plain', b'')
+                        return
+                    status = 200 if outer.dial_state() == 'running' else 201
+                    if launch['pairing_code']:
                         try:
-                            outer.lounge.register_dial_pairing_code(launch['pairing_code'])
+                            recv.register_dial_pairing_code(launch['pairing_code'])
                         except Exception as exc:
                             outer._log('DIAL pairing failed: %s' % exc)
+                            self._send_bytes(503, 'text/plain', b'')
+                            return
+                    outer._dial_launch_until = time.time() + DIAL_LAUNCH_GRACE
                     try:
                         if launch['video_id'] and valid_video_id(launch['video_id']):
                             outer.controller.play_video_id(launch['video_id'])
@@ -438,7 +451,7 @@ class WebCastServer(object):
                     except Exception as exc:
                         outer._log('DIAL launch playback failed: %s' % exc)
                     self._send_bytes(
-                        201,
+                        status,
                         'text/plain',
                         b'',
                         extra_headers={'LOCATION': base_url + '/dial/apps/YouTube/run'},
@@ -537,8 +550,8 @@ class WebCastServer(object):
                             outer.room_name = str(data['room_name'])
                             if outer.discovery is not None:
                                 outer.discovery.room_name = outer.room_name
-                            if outer.lounge is not None:
-                                outer.lounge.screen_name = outer.room_name
+                            for recv in outer.lounges.values():
+                                recv.screen_name = outer.room_name
                         outer.notify_status_change()
                         self._send_json(200, result)
                     else:
@@ -554,6 +567,7 @@ class WebCastServer(object):
                     return
                 parsed = urlparse(self.path)
                 if parsed.path in ('/dial/apps/YouTube/run', '/dial/apps/YouTube/run/'):
+                    outer._dial_launch_until = 0.0
                     outer.controller.transport({'action': 'stop'})
                     outer.notify_status_change()
                     self._send_bytes(200, 'text/plain', b'')
@@ -561,6 +575,14 @@ class WebCastServer(object):
                 self._send_bytes(404, 'text/plain', b'')
 
         return ReusableThreadingHTTPServer((bind_address, port), Handler)
+
+    def dial_state(self):
+        """Return the DIAL YouTube app state: 'running' only during a cast session."""
+        if time.time() < self._dial_launch_until:
+            return 'running'
+        if any(recv.has_senders for recv in self.lounges.values()):
+            return 'running'
+        return 'stopped'
 
     def notify_status_change(self):
         with self._sse_lock:

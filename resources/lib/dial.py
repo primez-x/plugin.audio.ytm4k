@@ -46,16 +46,14 @@ def device_description_xml(friendly_name, device_uuid, base_url):
     )
 
 
-def youtube_app_xml(screen_id='', state='running', allow_stop=True):
-    """Return DIAL /dial/apps/YouTube status XML with YouTube Lounge screenId."""
-    safe_state = escape(state if state in ('running', 'stopped') else 'running')
-    additional = ''
-    if screen_id:
-        additional = (
-            '  <additionalData>\n'
-            '    <screenId>%s</screenId>\n'
-            '  </additionalData>\n' % escape(str(screen_id))
-        )
+def youtube_app_xml(state='stopped', allow_stop=True):
+    """Return DIAL /dial/apps/YouTube status XML.
+
+    Senders show "Playing YouTube" for a running app, so report 'running' only
+    while a cast session is active. No additionalData screenId is sent:
+    senders always pair through the launch POST pairingCode and theme.
+    """
+    safe_state = state if state in ('running', 'stopped') else 'stopped'
     link = '  <link rel="run" href="run"/>\n' if safe_state == 'running' else ''
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -64,14 +62,16 @@ def youtube_app_xml(screen_id='', state='running', allow_stop=True):
         '  <options allowStop="%s"/>\n'
         '  <state>%s</state>\n'
         '%s'
-        '%s'
         '</service>\n'
-        % (DIAL_NS, 'true' if allow_stop else 'false', safe_state, link, additional)
+        % (DIAL_NS, 'true' if allow_stop else 'false', safe_state, link)
     )
 
 
 def parse_launch_payload(raw_body):
-    """Parse POST /dial/apps/YouTube form body (pairingCode, v, list, theme)."""
+    """Parse POST /dial/apps/YouTube form body (pairingCode, v, list, theme).
+
+    theme is 'cl' for the YouTube app and 'm' for the YouTube Music app.
+    """
     if isinstance(raw_body, bytes):
         raw_body = raw_body.decode('utf-8', errors='replace')
     parsed = parse_qs(raw_body or '', keep_blank_values=False)
