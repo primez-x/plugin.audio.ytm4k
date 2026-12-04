@@ -9,14 +9,152 @@
 """
 
 import json
+from urllib.parse import urlparse
 
-from models import normalize_track
+from models import normalize_track, valid_video_id
 import routes
 
 
 PLAYLIST_MUSIC = 0
 PLAYLIST_VIDEO = 1
 ADDON_ID = 'plugin.audio.ytm4k'
+PENDING_RESOLVE_PROP = 'YTM4K.PendingResolve'
+
+
+def ytm_track_from_url(url):
+    """Parse a YTM4K plugin://.../play URL into track metadata, or None."""
+    raw = str(url or '')
+    if not raw.startswith(routes.PLUGIN_BASE):
+        return None
+    segs, params = routes.parse_route(raw)
+    if not segs or segs[0] != 'play':
+        return None
+    vid = str(params.get('video_id') or '').strip()
+    if not valid_video_id(vid):
+        return None
+    dur_raw = str(params.get('duration') or '')
+    return {
+        'video_id': vid,
+        'title': params.get('title') or vid,
+        'artist': params.get('artist') or '',
+        'album': params.get('album') or '',
+        'duration': int(dur_raw) if dur_raw.isdigit() else 0,
+        'thumbnail': params.get('thumb') or '',
+    }
+
+
+def _pending_resolve(home_win):
+    if home_win is None:
+        return {}
+    raw = home_win.getProperty(PENDING_RESOLVE_PROP) or ''
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def stage_pending_resolve(home_win, track, playback_mode, stream_url='', is_video=False):
+    """Stage resolved track metadata until Kodi actually starts playing that track."""
+    if home_win is None or not track or not track.get('video_id'):
+        return
+    payload = {
+        'video_id': str(track['video_id']),
+        'track': dict(track),
+        'mode': str(playback_mode or 'audio_only'),
+        'stream_url': str(stream_url or ''),
+        'is_video': bool(is_video),
+    }
+    home_win.setProperty(PENDING_RESOLVE_PROP, json.dumps(payload, separators=(',', ':')))
+
+
+def consume_pending_resolve(home_win, video_id):
+    """Pop staged resolve metadata matching video_id, or return None."""
+    if home_win is None or not video_id:
+        return None
+    data = _pending_resolve(home_win)
+    if data.get('video_id') == video_id:
+        home_win.clearProperty(PENDING_RESOLVE_PROP)
+        return data
+    return None
+
+
+def ytm_stream_video_id(url, home_win=None):
+    """Extract the video ID from a local YTM4K /audio/<vid> proxy URL, or ''."""
+    if home_win is None:
+        return ''
+    http_port = home_win.getProperty('YTM4K.HttpPort') or ''
+    if not http_port.isdigit():
+        return ''
+    raw = str(url or '')
+    if not raw.startswith('http://127.0.0.1:'):
+        return ''
+    parsed = urlparse(raw)
+    if parsed.hostname != '127.0.0.1' or parsed.port != int(http_port):
+        return ''
+    if parsed.path.startswith('/audio/'):
+        vid = parsed.path[len('/audio/'):].strip('/')
+        if valid_video_id(vid):
+            return vid
+    return ''
+
+
+def is_ytm_stream(url, home_win=None):
+    """True when url belongs to YTM4K (plugin play URL, local proxy/DASH, or staged stream)."""
+    raw = str(url or '')
+    if not raw:
+        return False
+    if ytm_track_from_url(raw) is not None:
+        return True
+    if ytm_stream_video_id(raw, home_win):
+        return True
+    if home_win is not None:
+        expected = home_win.getProperty('YTM4K.StreamUrl') or ''
+        if expected and raw == expected:
+            return True
+        pending = _pending_resolve(home_win)
+        if pending.get('stream_url') and raw == pending['stream_url']:
+            return True
+        http_port = home_win.getProperty('YTM4K.HttpPort') or ''
+        if http_port.isdigit() and raw.startswith('http://127.0.0.1:%s/dash/' % http_port):
+            return True
+    return False
+
+
+def active_ytm_video_id(xbmc_mod, home_win=None):
+    """Return the video_id of the YTM4K track Kodi is currently playing, or ''."""
+    playing_file = ''
+    try:
+        player = xbmc_mod.Player()
+        if getattr(player, 'isPlaying', None) and player.isPlaying():
+            playing_file = player.getPlayingFile() or ''
+    except RuntimeError:
+        playing_file = ''
+
+    url_track = ytm_track_from_url(playing_file)
+    if url_track:
+        return url_track['video_id']
+    stream_vid = ytm_stream_video_id(playing_file, home_win)
+    if stream_vid:
+        return stream_vid
+    if playing_file and is_ytm_stream(playing_file, home_win):
+        pending = _pending_resolve(home_win)
+        if pending.get('stream_url') and playing_file == pending['stream_url']:
+            return str(pending.get('video_id') or '')
+        return str(home_win.getProperty('YTM4K.CurrentTrackId') or '') if home_win else ''
+
+    playerid, _ptype = get_active_player(xbmc_mod)
+    if playerid is None:
+        return ''
+    item_resp = jsonrpc(xbmc_mod, 'Player.GetItem', {'playerid': playerid, 'properties': ['file']}) or {}
+    item = item_resp.get('item') if isinstance(item_resp, dict) else {}
+    item_file = str(item.get('file') or '') if isinstance(item, dict) else ''
+    url_track = ytm_track_from_url(item_file)
+    if url_track:
+        return url_track['video_id']
+    return ''
 
 
 def jsonrpc(xbmc_mod, method, params=None):
@@ -66,13 +204,14 @@ def get_volume_state(xbmc_mod):
     return volume, muted
 
 
-def get_playback_state(xbmc_mod, home_win=None):
+def get_playback_state(xbmc_mod, home_win=None, playing_file=None):
     """Inspect active Kodi player and YTM4K Home properties."""
     playerid, ptype = get_active_player(xbmc_mod)
     volume, muted = get_volume_state(xbmc_mod)
 
     base = {
         'playing': False,
+        'is_ytm': False,
         'paused': False,
         'player_type': ptype,
         'playerid': playerid,
@@ -111,13 +250,66 @@ def get_playback_state(xbmc_mod, home_win=None):
     base['position'] = _time_to_seconds(props.get('time')) if isinstance(props, dict) else 0.0
     base['duration'] = _time_to_seconds(props.get('totaltime')) if isinstance(props, dict) else 0.0
     base['queue_index'] = int(props.get('position') or 0) if isinstance(props, dict) else 0
-    if item.get('title') and not base['title']:
-        base['title'] = item['title']
+
     artists = item.get('artist')
-    if isinstance(artists, list) and artists and not base['artist']:
-        base['artist'] = ', '.join(str(a) for a in artists)
-    if item.get('album') and not base['album']:
-        base['album'] = item['album']
+    item_artist = ', '.join(str(a) for a in artists) if isinstance(artists, list) else str(artists or '')
+    item_file = str(item.get('file') or '')
+    pf = str(playing_file or '')
+
+    url_track = ytm_track_from_url(item_file) or ytm_track_from_url(pf)
+    stream_vid = ytm_stream_video_id(pf, home_win) or ytm_stream_video_id(item_file, home_win)
+    is_ytm = bool(url_track or stream_vid or is_ytm_stream(pf, home_win) or is_ytm_stream(item_file, home_win))
+    base['is_ytm'] = is_ytm
+
+    if is_ytm:
+        pending = _pending_resolve(home_win)
+        vid = (
+            (url_track['video_id'] if url_track else '')
+            or stream_vid
+            or (str(pending.get('video_id') or '') if pending and pf and pf == pending.get('stream_url') else '')
+            or (home_win.getProperty('YTM4K.CurrentTrackId') if home_win else '')
+        )
+        home_matches = bool(home_win and vid and home_win.getProperty('YTM4K.CurrentTrackId') == vid)
+        pending_track = (
+            pending.get('track')
+            if (pending and pending.get('video_id') == vid and isinstance(pending.get('track'), dict))
+            else {}
+        )
+        base['video_id'] = vid
+        base['title'] = (
+            (home_win.getProperty('YTM4K.CurrentTrackTitle') if home_matches else '')
+            or item.get('title')
+            or pending_track.get('title')
+            or (url_track['title'] if url_track else '')
+            or vid
+        )
+        base['artist'] = (
+            (home_win.getProperty('YTM4K.CurrentTrackArtist') if home_matches else '')
+            or item_artist
+            or pending_track.get('artist')
+            or (url_track['artist'] if url_track else '')
+        )
+        base['album'] = (
+            (home_win.getProperty('YTM4K.CurrentTrackAlbum') if home_matches else '')
+            or item.get('album')
+            or pending_track.get('album')
+            or (url_track['album'] if url_track else '')
+        )
+        base['thumbnail'] = (
+            (home_win.getProperty('YTM4K.CurrentTrackThumb') if home_matches else '')
+            or pending_track.get('thumbnail')
+            or (url_track['thumbnail'] if url_track else '')
+            or item.get('thumbnail')
+            or ''
+        )
+        base['liked'] = (home_win.getProperty('YTM4K.CurrentTrackLiked') == 'true') if home_matches else False
+    else:
+        base['video_id'] = ''
+        base['title'] = item.get('title') or ''
+        base['artist'] = item_artist
+        base['album'] = item.get('album') or ''
+        base['thumbnail'] = item.get('thumbnail') or ''
+        base['liked'] = False
     return base
 
 

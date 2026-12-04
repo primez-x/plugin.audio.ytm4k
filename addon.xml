@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.5" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.1.6" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.1.5
+        <news>v0.1.6
+- Fix cast and OSD track sync across gapless PAPlayer playlist transitions: recognize YTM4K plugin play URLs and local proxy streams instead of matching only the last resolved stream URL.
+- Stage pre-queued PAPlayer track metadata until Kodi starts the next track so the current song does not switch early in OSD, Web-Cast, Lounge, or history.
+- Push full Lounge playback state on remoteConnected, push immediately on Kodi play/pause/seek events, and drop stale cast listId values when Kodi switches outside a cast playlist.
+
+v0.1.5
 - Fix cast volume bouncing between phone and TV: apply setVolume directly without echoing stale volume back to the sole sender, debounce multi-remote and local Kodi volume updates, and handle delta and mute fields.
 - Cut cast command latency by moving outbound Lounge state posts off the receive thread onto a single serialized keep-alive sender.
 - Prevent Web-Cast volume and seek sliders from snapping back while a request is in flight.

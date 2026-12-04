@@ -434,11 +434,17 @@ class YTMPlugin(object):
                     self.xbmcplugin.setResolvedUrl(handle, False, self.xbmcgui.ListItem())
                     return
 
-        self.store.record_play(track, position=0.0, duration=duration, increment=True)
-        liked = self.store.is_favorite(video_id)
-        kodi_bridge.publish_now_playing_properties(
-            self.home, track, mode, liked=liked, stream_url=stream_url, is_video=want_video
-        )
+        active_vid = kodi_bridge.active_ytm_video_id(self.xbmc, self.home)
+        if active_vid and active_vid != video_id:
+            kodi_bridge.stage_pending_resolve(
+                self.home, track, mode, stream_url=stream_url, is_video=want_video
+            )
+        else:
+            self.store.record_play(track, position=0.0, duration=duration, increment=True)
+            liked = self.store.is_favorite(video_id)
+            kodi_bridge.publish_now_playing_properties(
+                self.home, track, mode, liked=liked, stream_url=stream_url, is_video=want_video
+            )
         self.xbmcplugin.setResolvedUrl(handle, True, li)
 
     def _auth_start(self):

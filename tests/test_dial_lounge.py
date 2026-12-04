@@ -570,6 +570,86 @@ class DialAndLoungeTest(unittest.TestCase):
             srv.server_close()
             t.join(timeout=2.0)
 
+    def test_remote_connected_resyncs_already_listed_sender_and_stale_list_id_clears(self):
+        sent_posts = []
+        now = [500.0]
+        kodi_state = {
+            'video_id': '90bn6IuaNdc',
+            'playing': True,
+            'paused': False,
+            'position': 12.0,
+            'duration': 155.0,
+            'queue_index': 0,
+            'has_previous': False,
+            'has_next': True,
+            'volume': 75,
+            'muted': False,
+        }
+
+        def fake_http(url, data=None, headers=None, timeout=30):
+            if 'generate_screen_id' in url:
+                return b'scr_sync'
+            if 'get_lounge_token_batch' in url:
+                return json.dumps({'screens': [{'loungeToken': 'tok_sync'}]}).encode('utf-8')
+            if 'bc/bind' in url and data is not None and b'count=0' in data:
+                frame = '[[0,["c","SIDSYNC","",8]],[1,["S","GSSYNC"]]]'
+                return ('%d\n%s\n' % (len(frame), frame)).encode('utf-8')
+            if 'bc/bind' in url and data is not None:
+                sent_posts.append(data.decode('utf-8'))
+                return b''
+            return b''
+
+        recv = lounge.LoungeReceiver(
+            self.store,
+            theme='m',
+            screen_name='Kodi-Basement',
+            get_state=lambda: dict(kodi_state),
+            http_request=fake_http,
+            clock=lambda: now[0],
+        )
+        recv.open_session()
+        devices = json.dumps([{'type': 'REMOTE_CONTROL', 'id': 'r1', 'name': 'iPhone'}])
+        recv._handle_events([(2, 'loungeStatus', [{'devices': devices}])])
+        sent_posts.clear()
+
+        # Remote casts a 2-track playlist.
+        recv._handle_events([(3, 'setPlaylist', [{
+            'videoId': '90bn6IuaNdc',
+            'videoIds': '90bn6IuaNdc,TU2kznN8diY',
+            'listId': 'RD_CAST_1',
+            'currentIndex': '0',
+        }])])
+        self.assertTrue(any('req0_listId=RD_CAST_1' in p for p in sent_posts))
+        sent_posts.clear()
+
+        # Track 2 in the same cast playlist keeps listId and updates videoId + currentIndex.
+        kodi_state.update({'video_id': 'TU2kznN8diY', 'queue_index': 1, 'position': 5.0})
+        recv.report_now_playing()
+        self.assertEqual(len(sent_posts), 1)
+        self.assertIn('req0_videoId=TU2kznN8diY', sent_posts[0])
+        self.assertIn('req0_listId=RD_CAST_1', sent_posts[0])
+        self.assertIn('req0_currentIndex=1', sent_posts[0])
+        sent_posts.clear()
+
+        # Kodi switches to a track outside the cast playlist: listId must not stay stale.
+        kodi_state.update({'video_id': 'qz0W4XPCiQs', 'queue_index': 9, 'position': 42.0})
+        recv.report_now_playing()
+        self.assertEqual(len(sent_posts), 1)
+        self.assertIn('req0_videoId=qz0W4XPCiQs', sent_posts[0])
+        self.assertNotIn('listId=RD_CAST_1', sent_posts[0])
+        sent_posts.clear()
+
+        # Phone wakes and emits remoteConnected while still in loungeStatus senders: must push full state!
+        recv._handle_events([(4, 'remoteConnected', [{'id': 'r1', 'name': 'iPhone'}])])
+        self.assertEqual(len(sent_posts), 1)
+        self.assertIn('req0_videoId=qz0W4XPCiQs', sent_posts[0])
+        self.assertIn('onHasPreviousNextChanged', sent_posts[0])
+        self.assertIn('onVolumeChanged', sent_posts[0])
+
+        # remoteDisconnected removes sender cleanly.
+        recv._handle_events([(5, 'remoteDisconnected', [{'id': 'r1', 'name': 'iPhone'}])])
+        self.assertFalse(recv.has_senders)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -590,18 +590,30 @@ class LoungeReceiver(object):
                     'list_id': cast.get('list_id', ''), 'index': cast.get('index', 0),
                 }
         if kodi_active:
+            if cast and cast.get('video_ids') and kodi_vid not in cast['video_ids']:
+                self._cast = {}
+                cast = {}
             duration = float(info.get('duration') or 0.0)
             if duration <= 0:
                 state = STATE_LOADING
             else:
                 state = STATE_PAUSED if info.get('paused') else STATE_PLAYING
+            index = int(info.get('queue_index') or 0)
+            if (
+                cast
+                and len(cast.get('video_ids') or ()) == 1
+                and kodi_vid == cast.get('video_id')
+                and index == 0
+                and cast.get('index', 0) > 0
+            ):
+                index = cast['index']
             return {
                 'video_id': kodi_vid,
                 'state': state,
                 'position': float(info.get('position') or 0.0),
                 'duration': duration,
                 'list_id': cast.get('list_id', '') if cast else '',
-                'index': int(info.get('queue_index') or 0),
+                'index': index,
             }
         if cast:
             return {
@@ -860,6 +872,25 @@ class LoungeReceiver(object):
                 continue
             elif name == 'loungeStatus':
                 self._update_senders(data)
+            elif name == 'remoteConnected':
+                rid = str(data.get('id') or '')
+                if rid and rid not in self.senders and data.get('type', 'REMOTE_CONTROL') == 'REMOTE_CONTROL':
+                    rname = str(data.get('name') or data.get('clientName') or 'remote')
+                    self.senders[rid] = rname
+                    self._log('Lounge (%s) remote connected: %s' % (self.theme, rname))
+                with self._tx_cond:
+                    self._sent_nav = None
+                    self._sent_volume = None
+                    self._remote_volume_until = 0.0
+                    self._pending_volume_at = None
+                self.request_report()
+            elif name == 'remoteDisconnected':
+                rid = str(data.get('id') or '')
+                if rid and rid in self.senders:
+                    rname = self.senders.pop(rid)
+                    self._log('Lounge (%s) remote disconnected: %s' % (self.theme, rname))
+                if not self.senders:
+                    self._cast = {}
             elif name == 'getNowPlaying':
                 self.request_report()
             elif name == 'getVolume':
@@ -879,6 +910,9 @@ class LoungeReceiver(object):
                         start_time = float(data.get('currentTime') or 0.0)
                     except (TypeError, ValueError):
                         start_time = 0.0
+                    vids_raw = str(data.get('videoIds') or '').strip()
+                    vid_set = set(v.strip() for v in vids_raw.split(',') if valid_video_id(v.strip())) if vids_raw else set()
+                    vid_set.add(str(data['videoId']))
                     self._cast = {
                         'video_id': str(data['videoId']),
                         'list_id': str(data.get('listId') or ''),
@@ -886,9 +920,16 @@ class LoungeReceiver(object):
                         'start_time': start_time,
                         'since': self._clock(),
                         'started': False,
+                        'video_ids': vid_set,
                     }
                     # Confirm the cast at once so the remote does not fall back to local playback.
                     self.request_report()
+                elif name in ('addVideo', 'insertVideo'):
+                    added_vid = str(data.get('videoId') or '').strip()
+                    if self._cast and valid_video_id(added_vid):
+                        self._cast.setdefault('video_ids', set()).add(added_vid)
+                elif name == 'clearPlaylist':
+                    self._cast = {}
                 try:
                     self._on_command(name, data)
                 except Exception as exc:

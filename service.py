@@ -199,6 +199,18 @@ class YTMService(object):
             if self.http_server:
                 self.http_server.notify_status_change()
             return
+        if sender == 'xbmc' and method in (
+            'Player.OnPlay', 'Player.OnAVStart', 'Player.OnPause', 'Player.OnResume', 'Player.OnSeek',
+        ):
+            if self.http_server:
+                self.http_server.notify_status_change()
+            if self._loaded_stream or method in ('Player.OnPlay', 'Player.OnAVStart'):
+                self._push_lounge_state_async()
+            return
+        if sender == 'xbmc' and method == 'Player.OnStop':
+            if self.http_server:
+                self.http_server.notify_status_change()
+            return
         if sender != ADDON_ID:
             return
         name = str(method or '').split('.')[-1]
@@ -355,13 +367,13 @@ class YTMService(object):
 
     def _lounge_state(self):
         """Playback state for Lounge remotes: Kodi's state only while a YTM4K stream plays."""
-        state = kodi_bridge.get_playback_state(self.xbmc, self.home)
         try:
             player = self.xbmc.Player()
             playing_file = player.getPlayingFile() if player.isPlaying() else ''
         except RuntimeError:
             playing_file = ''
-        if not playing_file or playing_file != (self.home.getProperty('YTM4K.StreamUrl') or ''):
+        state = kodi_bridge.get_playback_state(self.xbmc, self.home, playing_file=playing_file)
+        if not state.get('playing') or not state.get('is_ytm'):
             return {'playing': False, 'volume': state['volume'], 'muted': state['muted']}
         index = int(state.get('queue_index') or 0)
         state['has_previous'] = index > 0
@@ -369,6 +381,49 @@ class YTMService(object):
         state['has_next'] = self._setting_bool('autoplay_radio', True) or bool(
             kodi_bridge.get_next_queue_item(self.xbmc, index, playback_mode=self.ctrl.playback_mode()))
         return state
+
+    def _sync_active_track_properties(self, current_id, state, playing_file, ts):
+        """Promote staged resolve metadata or sync Home properties to the actually playing track."""
+        if not valid_video_id(current_id):
+            return
+        pending = kodi_bridge.consume_pending_resolve(self.home, current_id)
+        if pending is not None:
+            track = pending.get('track') or {'video_id': current_id, 'title': current_id}
+            liked = self.store.is_favorite(current_id)
+            kodi_bridge.publish_now_playing_properties(
+                self.home,
+                track,
+                pending.get('mode') or self.ctrl.playback_mode(),
+                liked=liked,
+                stream_url=pending.get('stream_url') or playing_file,
+                is_video=bool(pending.get('is_video')),
+            )
+            self.store.record_play(
+                track,
+                position=0.0,
+                duration=float(track.get('duration') or state.get('duration') or 0.0),
+                increment=True,
+                now=ts,
+            )
+            return
+        if current_id != (self.home.getProperty('YTM4K.CurrentTrackId') or ''):
+            track = {
+                'video_id': current_id,
+                'title': state.get('title') or current_id,
+                'artist': state.get('artist') or '',
+                'album': state.get('album') or '',
+                'thumbnail': state.get('thumbnail') or '',
+                'duration': int(state.get('duration') or 0),
+            }
+            liked = self.store.is_favorite(current_id)
+            kodi_bridge.publish_now_playing_properties(
+                self.home,
+                track,
+                self.ctrl.playback_mode(),
+                liked=liked,
+                stream_url=playing_file,
+                is_video=(state.get('player_type') == 'video'),
+            )
 
     def _push_lounge_state_async(self):
         for recv in self.lounge_receivers.values():
@@ -392,29 +447,17 @@ class YTMService(object):
         except RuntimeError:
             playing_file = ''
 
-        expected_stream = self.home.getProperty('YTM4K.StreamUrl') or ''
-        is_ytm = bool(playing_file and expected_stream and playing_file == expected_stream)
-
-        if playing_file != self._loaded_stream:
-            with self._lock:
-                self._loaded_stream = playing_file
-                self._skips = None
-                self._skips_for_stream = ''
-            self._prev_sample = None
-            self._prebuffered_for = ''
-            self._autoplayed_for = ''
-            if is_ytm:
-                self._saved_at = ts
-                is_video = self.home.getProperty('YTM4K.IsVideo') == 'true'
-                vid = self.home.getProperty('YTM4K.VideoId') or ''
-                if is_video and valid_video_id(vid):
-                    cats = sponsorblock.categories_for(self._sb_settings())
-                    if cats:
-                        self._load_sponsorblock_async(playing_file, vid, cats)
-                if self.http_server:
-                    self.http_server.notify_status_change()
+        is_ytm = bool(playing_file and kodi_bridge.is_ytm_stream(playing_file, self.home))
 
         if not is_ytm:
+            if self._loaded_stream:
+                with self._lock:
+                    self._loaded_stream = ''
+                    self._skips = None
+                    self._skips_for_stream = ''
+                self._prev_sample = None
+                self._prebuffered_for = ''
+                self._autoplayed_for = ''
             self._lounge_idle_ticks += 1
             if self._last_lounge_sig is not None and self._lounge_idle_ticks >= LOUNGE_IDLE_TICKS:
                 # YTM4K playback ended or Kodi plays other content: tell connected remotes once.
@@ -431,9 +474,36 @@ class YTMService(object):
 
         # Run OSD Next-Track, Prebuffer, Autoplay, and Lounge sync ABOVE the steady() gate
         # so pauses and seeks still update controllers and large playlists never truncate.
-        current_id = self.home.getProperty('YTM4K.CurrentTrackId') or ''
         mode = self.ctrl.playback_mode()
-        state = kodi_bridge.get_playback_state(self.xbmc, self.home)
+        state = kodi_bridge.get_playback_state(self.xbmc, self.home, playing_file=playing_file)
+        url_track = kodi_bridge.ytm_track_from_url(playing_file)
+        current_id = (
+            (state.get('video_id') if state.get('is_ytm') else '')
+            or (url_track['video_id'] if url_track else '')
+            or kodi_bridge.ytm_stream_video_id(playing_file, self.home)
+            or (self.home.getProperty('YTM4K.CurrentTrackId') or '')
+        )
+        self._sync_active_track_properties(current_id, state, playing_file, ts)
+
+        stream_key = '%s|%s' % (current_id, playing_file)
+        if stream_key != self._loaded_stream:
+            with self._lock:
+                self._loaded_stream = stream_key
+                self._skips = None
+                self._skips_for_stream = ''
+            self._prev_sample = None
+            self._prebuffered_for = ''
+            self._autoplayed_for = ''
+            self._saved_at = ts
+            is_video = self.home.getProperty('YTM4K.IsVideo') == 'true'
+            vid = self.home.getProperty('YTM4K.VideoId') or ''
+            if is_video and valid_video_id(vid):
+                cats = sponsorblock.categories_for(self._sb_settings())
+                if cats:
+                    self._load_sponsorblock_async(stream_key, vid, cats)
+            if self.http_server:
+                self.http_server.notify_status_change()
+
         q_idx = state.get('queue_index', 0)
         next_item = kodi_bridge.get_next_queue_item(self.xbmc, q_idx, playback_mode=mode)
 
@@ -469,7 +539,7 @@ class YTMService(object):
             self._autoplayed_for = current_id
             self._append_autoplay_async(current_id, mode)
 
-        sig = (current_id, state.get('paused'), int(pos // 5))
+        sig = (current_id, state.get('paused'), q_idx, int(pos // 5))
         if sig != self._last_lounge_sig:
             self._last_lounge_sig = sig
             self._push_lounge_state_async()
@@ -486,7 +556,7 @@ class YTMService(object):
             return
 
         with self._lock:
-            skips = self._skips if self._skips_for_stream == playing_file else None
+            skips = self._skips if self._skips_for_stream == stream_key else None
         if skips is not None:
             seg = skips.check(pos)
             if seg is not None:
