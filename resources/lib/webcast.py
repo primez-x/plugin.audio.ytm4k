@@ -550,6 +550,14 @@ class WebCastServer(object):
                         result = outer.controller.sign_out_oauth()
                         outer.notify_status_change()
                         self._send_json(200, result)
+                    elif path == '/api/setup/oauth/verify':
+                        result = outer.controller.verify_account()
+                        outer.notify_status_change()
+                        self._send_json(200, result)
+                    elif path == '/api/setup/oauth/clear':
+                        result = outer.controller.clear_oauth_credentials()
+                        outer.notify_status_change()
+                        self._send_json(200, result)
                     elif path == '/api/setup/settings':
                         result = outer.controller.update_settings(data)
                         if data.get('room_name'):

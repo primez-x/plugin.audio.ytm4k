@@ -134,15 +134,7 @@ class YTMPlugin(object):
         self.home = home_win if home_win is not None else self.xbmcgui.Window(10000)
 
         self.store = store or store_mod.Store(self.profile_dir)
-        # Migrate any secret entered in Kodi settings.xml into 0600 oauth_credentials.json.
         gui_cid = self.addon.getSetting('oauth_client_id') or ''
-        gui_sec = self.addon.getSetting('oauth_client_secret') or ''
-        if gui_cid and gui_sec:
-            creds = self.store.load_oauth()
-            creds['client_id'] = gui_cid
-            creds['client_secret'] = gui_sec
-            self.store.save_oauth(creds)
-            self.addon.setSetting('oauth_client_secret', '')
         self.oauth = oauth or oauth_mod.OAuthManager(
             self.store,
             client_id=gui_cid,
@@ -164,6 +156,7 @@ class YTMPlugin(object):
             home_win=self.home,
             log=self._log,
         )
+        self.ctrl.migrate_gui_credentials()
         self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
 
     def _log(self, msg, level=None):
@@ -304,7 +297,11 @@ class YTMPlugin(object):
         self._add_folder(handle, self._loc(32112), 'search', icon='DefaultAddonsSearch.png')
         self._add_action(handle, '%s [%s]' % (self._loc(32122), mode_tag), 'toggle_mode', icon='DefaultMusicVideos.png')
         self._add_folder(handle, self._loc(32114), 'cast', icon='DefaultNetwork.png')
-        if not signed_in:
+        if signed_in:
+            summary = self.ctrl.get_auth_summary()
+            acct = summary.get('account_name') or summary.get('account_handle') or 'Google TV OAuth'
+            self._add_action(handle, '%s: %s' % (self._loc(32132), acct), 'auth/status', icon='DefaultUser.png')
+        else:
             self._add_action(handle, self._loc(32115), 'auth/start', icon='DefaultUser.png')
         self.xbmcplugin.endOfDirectory(handle)
 
@@ -503,7 +500,9 @@ class YTMPlugin(object):
 
         if signed_in:
             self.store.cache_delete('home:')
-            self._notify('Google TV OAuth signed in')
+            summary = self.ctrl.verify_account()
+            acct = summary.get('account_name') or summary.get('account_handle')
+            self._notify(('Signed in as %s' % acct) if acct else 'Google TV OAuth signed in')
             self.xbmc.executebuiltin('Container.Refresh')
 
     def _cast_menu(self, handle):
@@ -850,8 +849,30 @@ class YTMPlugin(object):
                 self._auth_start()
             elif second == 'logout':
                 self.ctrl.sign_out_oauth()
-                self._notify('Signed out of Google TV OAuth')
+                self._notify('Signed out — switched to signed-out mode')
                 self.xbmc.executebuiltin('Container.Refresh')
+            elif second == 'status':
+                summary = self.ctrl.verify_account()
+                self.xbmcgui.Dialog().textviewer(
+                    'YTM4K — Account & Experience Status',
+                    self.ctrl.format_account_report(summary),
+                )
+            elif second == 'guide':
+                summary = self.ctrl.get_auth_summary()
+                self.xbmcgui.Dialog().textviewer(
+                    'YTM4K — Signed-Out vs Signed-In',
+                    self.ctrl.format_auth_guide(summary),
+                )
+            elif second == 'clear_credentials':
+                confirmed = self.xbmcgui.Dialog().yesno(
+                    'Clear OAuth Credentials',
+                    'Remove saved Google Cloud TV OAuth Client ID, Client Secret, and sign-in tokens?\n\n'
+                    'YTM4K will return to signed-out mode. Local favorites, playlists, and history stay intact.',
+                )
+                if confirmed:
+                    self.ctrl.clear_oauth_credentials()
+                    self._notify('Saved OAuth credentials cleared')
+                    self.xbmc.executebuiltin('Container.Refresh')
             return
 
         if first == 'cast':

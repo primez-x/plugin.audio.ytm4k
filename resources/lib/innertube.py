@@ -700,6 +700,76 @@ def _score_video(raw, core, artist, original):
     return score
 
 
+_PREMIUM_POSITIVE_PHRASES = (
+    'your premium benefits',
+    'youtube premium benefits',
+    'music premium benefits',
+    'manage premium',
+    'premium membership',
+    'premium member',
+)
+_PREMIUM_UPSELL_PHRASES = (
+    'get youtube premium',
+    'get music premium',
+    'try youtube premium',
+    'try music premium',
+    'upgrade to premium',
+    'subscribe to premium',
+    'free trial',
+)
+
+
+def _parse_account_menu(data):
+    """Extract account display name, handle, and Premium status from account_menu JSON."""
+    name = ''
+    handle = ''
+    byline = ''
+    for _, header in _find(data, ('activeAccountHeaderRenderer',)):
+        name = _text(header.get('accountName')) or name
+        handle = _text(header.get('channelHandle')) or handle
+        byline = _text(header.get('accountByline')) or byline
+        break
+    if not name:
+        for _, item in _find(data, ('accountItemRenderer',)):
+            if item.get('isSelected'):
+                name = _text(item.get('accountName')) or name
+                handle = _text(item.get('channelHandle')) or handle
+                byline = _text(item.get('accountByline')) or byline
+                break
+    if handle and not handle.startswith('@'):
+        handle = '@' + handle
+
+    saw_premium = False
+    saw_upsell = False
+    byline_low = byline.casefold()
+    if 'premium' in byline_low and not any(p in byline_low for p in _PREMIUM_UPSELL_PHRASES):
+        saw_premium = True
+
+    for _, link in _find(data, ('compactLinkRenderer', 'menuNavigationItemRenderer', 'menuServiceItemRenderer',
+                                'metadataBadgeRenderer', 'badgeRenderer')):
+        text = ' '.join(part for part in (
+            _text(link.get('title')),
+            _text(link.get('text')),
+            _str(link.get('label')),
+            _text(link.get('subtitle')),
+        ) if part).casefold()
+        if not text:
+            continue
+        if any(phrase in text for phrase in _PREMIUM_UPSELL_PHRASES):
+            saw_upsell = True
+        elif any(phrase in text for phrase in _PREMIUM_POSITIVE_PHRASES):
+            saw_premium = True
+
+    if saw_premium and not saw_upsell:
+        premium = 'yes'
+    elif saw_upsell and not saw_premium:
+        premium = 'no'
+    else:
+        premium = 'unknown'
+
+    return {'name': name, 'handle': handle, 'premium': premium}
+
+
 class YTMClient(object):
     """YouTube Music catalog, account, and playback resolution."""
 
@@ -1175,6 +1245,14 @@ class YTMClient(object):
     def subscribe_artist(self, channel_id, subscribe=True):
         endpoint = 'subscription/subscribe' if subscribe else 'subscription/unsubscribe'
         return self._tv_action(endpoint, {'channelIds': [channel_id]})
+
+    def get_account_info(self, access_token=None):
+        """Fetch active TVHTML5 account name, handle, and Premium indicator."""
+        token = access_token or self._tv_token()
+        if not token:
+            return {}
+        data = self._post('tvhtml5', 'account/account_menu', {}, token=token, hl='en')
+        return _parse_account_menu(data)
 
     # --- Playback stream resolution ---
 

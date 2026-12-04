@@ -10,6 +10,7 @@
 """
 
 import threading
+import time
 
 import kodi_bridge
 import lyrics as lyrics_mod
@@ -23,6 +24,25 @@ from models import (
 HOME_TTL = 900
 CHARTS_TTL = 6 * 3600
 CATALOG_TTL = 3600
+AUTH_VERIFY_TTL = 6 * 3600
+AUTH_PROFILE_KV_KEY = 'auth_profile'
+
+
+def _fmt_timestamp(ts):
+    try:
+        val = float(ts or 0)
+    except (TypeError, ValueError):
+        return ''
+    if val <= 0:
+        return ''
+    return time.strftime('%Y-%m-%d %H:%M', time.localtime(val))
+
+
+def _short_error(msg, max_len=72):
+    text = ' '.join(str(msg or '').split())
+    if len(text) <= max_len:
+        return text
+    return text[:max_len - 3].rstrip() + '...'
 
 
 class YTMController(object):
@@ -66,10 +86,16 @@ class YTMController(object):
 
     def get_status(self):
         st = kodi_bridge.get_playback_state(self.xbmc, self.home_win)
+        summary = self.get_auth_summary()
         st['room_name'] = self.room_name()
         st['playback_mode'] = self.playback_mode()
-        st['signed_in'] = self.oauth.is_signed_in()
-        st['oauth_configured'] = self.oauth.is_configured()
+        st['signed_in'] = summary['signed_in']
+        st['oauth_configured'] = summary['oauth_configured']
+        st['account_name'] = summary['account_name']
+        st['account_handle'] = summary['account_handle']
+        st['auth_status'] = summary['status_label']
+        st['auth_validity'] = summary['validity']
+        st['auth_premium'] = summary['premium']
         vid = st.get('video_id') or ''
         if vid:
             st['liked'] = st.get('liked') or self.store.is_favorite(vid)
@@ -77,14 +103,431 @@ class YTMController(object):
 
     def get_setup_status(self):
         creds = self.store.load_oauth()
+        summary = self.get_auth_summary()
         return {
             'room_name': self.room_name(),
             'playback_mode': self.playback_mode(),
             'audio_codec': self.get_setting('audio_codec', 'opus'),
-            'signed_in': self.oauth.is_signed_in(),
-            'oauth_configured': self.oauth.is_configured(),
+            'hdr': self.get_setting('hdr', 'auto'),
+            'signed_in': summary['signed_in'],
+            'oauth_configured': summary['oauth_configured'],
             'has_client_id': bool(creds.get('client_id') or self.get_setting('oauth_client_id', '')),
+            'has_credentials': summary['has_credentials'],
+            'client_id_hint': summary['client_id_hint'],
+            'credential_state': summary['credential_state'],
+            'status_label': summary['status_label'],
+            'method_label': summary['method_label'],
+            'validity': summary['validity'],
+            'validity_label': summary['validity_label'],
+            'premium': summary['premium'],
+            'premium_label': summary['premium_label'],
+            'quality_label': summary['quality_label'],
+            'account_name': summary['account_name'],
+            'account_handle': summary['account_handle'],
+            'checked_at': summary['checked_at'],
+            'data_api_ok': summary['data_api_ok'],
+            'tv_api_ok': summary['tv_api_ok'],
+            'error': summary['error'],
         }
+
+    # --- Account Status, Credentials & Verification ---
+
+    def _oauth_signed_in(self, now=None):
+        if now is not None:
+            try:
+                return bool(self.oauth.is_signed_in(now=now))
+            except TypeError:
+                pass
+        return bool(self.oauth.is_signed_in())
+
+    def _oauth_credential_state(self):
+        fn = getattr(self.oauth, 'credential_state', None)
+        if callable(fn):
+            return fn()
+        creds = self.store.load_oauth()
+        cid = str(creds.get('client_id') or self.get_setting('oauth_client_id', '') or '').strip()
+        sec = str(creds.get('client_secret') or '').strip()
+        if cid and sec:
+            return 'configured'
+        if cid:
+            return 'missing_secret'
+        if sec:
+            return 'missing_client_id'
+        return 'none'
+
+    def _oauth_client_id_hint(self):
+        fn = getattr(self.oauth, 'client_id_hint', None)
+        if callable(fn):
+            return fn()
+        creds = self.store.load_oauth()
+        cid = str(creds.get('client_id') or self.get_setting('oauth_client_id', '') or '').strip()
+        if not cid:
+            return ''
+        return cid if len(cid) <= 18 else ('%s...%s' % (cid[:8], cid[-6:]))
+
+    def _oauth_has_expired_token(self, now=None):
+        fn = getattr(self.oauth, 'has_expired_token', None)
+        if callable(fn):
+            return bool(fn(now=now))
+        return False
+
+    def _set_if_changed(self, key, value):
+        target = str(value)
+        current = str(self.get_setting(key, '') or '')
+        if current != target:
+            self.set_setting(key, target)
+            return True
+        return False
+
+    def migrate_gui_credentials(self):
+        """Move any Client Secret from Kodi settings into 0600 storage and sync Client ID."""
+        gui_cid = str(self.get_setting('oauth_client_id', '') or '').strip()
+        gui_sec = str(self.get_setting('oauth_client_secret', '') or '').strip()
+        creds = self.store.load_oauth()
+        stored_cid = str(creds.get('client_id') or '').strip()
+        stored_sec = str(creds.get('client_secret') or '').strip()
+        updated = False
+        creds_changed = False
+
+        if gui_sec:
+            if gui_sec != stored_sec:
+                creds['client_secret'] = gui_sec
+                creds_changed = True
+                updated = True
+            self.set_setting('oauth_client_secret', '')
+
+        if gui_cid and gui_cid != stored_cid:
+            creds['client_id'] = gui_cid
+            creds_changed = True
+            updated = True
+        elif not gui_cid and stored_cid:
+            self._set_if_changed('oauth_client_id', stored_cid)
+
+        if updated:
+            self.store.save_oauth(creds)
+        if hasattr(self.oauth, '_client_id'):
+            self.oauth._client_id = str(creds.get('client_id') or gui_cid or '').strip()
+        if hasattr(self.oauth, '_client_secret'):
+            self.oauth._client_secret = str(creds.get('client_secret') or '').strip()
+        if creds_changed:
+            self.store.delete_kv(AUTH_PROFILE_KV_KEY)
+        return creds_changed
+
+    def _quality_label(self):
+        codec = str(self.get_setting('audio_codec', 'opus') or 'opus').lower()
+        mode = self.playback_mode()
+        hdr = str(self.get_setting('hdr', 'auto') or 'auto').lower()
+        audio_part = 'AAC ~131 kbps' if codec == 'aac' else 'Opus ~165 kbps'
+        if mode == 'audio_only':
+            return 'Audio: %s · Ad-free (signed-out player)' % audio_part
+        hdr_label = {'auto': 'HDR Auto', 'on': 'HDR On', 'off': 'HDR Off'}.get(hdr, 'HDR Auto')
+        return '%s · Video up to 4K60 DASH (%s)' % (audio_part, hdr_label)
+
+    def get_auth_summary(self, now=None):
+        """Build a non-secret summary of sign-in state, credentials, validity, Premium, and quality."""
+        signed_in = self._oauth_signed_in(now=now)
+        cred_state = self._oauth_credential_state()
+        oauth_configured = bool(self.oauth.is_configured())
+        has_credentials = cred_state != 'none'
+        cid_hint = self._oauth_client_id_hint()
+        expired_token = (not signed_in) and self._oauth_has_expired_token(now=now)
+        profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
+        if not isinstance(profile, dict):
+            profile = {}
+
+        method_map = {
+            'configured': 'Google TV OAuth (Client ID + Secret saved)',
+            'missing_secret': 'Google TV OAuth (Client ID saved, Secret missing)',
+            'missing_client_id': 'Google TV OAuth (Secret saved, Client ID missing)',
+            'none': 'Signed-out mode (no OAuth client)',
+        }
+        method_label = method_map.get(cred_state, method_map['none'])
+        quality_label = self._quality_label()
+
+        account_name = ''
+        account_handle = ''
+        premium = 'none'
+        validity = 'signed_out'
+        checked_at = 0.0
+        data_api_ok = None
+        tv_api_ok = None
+        error = ''
+
+        if not signed_in:
+            if expired_token or profile.get('status') == 'invalid':
+                validity = 'invalid'
+                error = str(profile.get('error') or 'Access token expired without refresh token')
+                status_label = 'Session expired — sign in again'
+                validity_label = 'Expired or revoked (sign in again)'
+            else:
+                status_label = 'Signed out'
+                validity_label = 'Signed out (cloud library off)'
+            premium_label = 'Not signed in (does not affect streams)'
+        else:
+            account_name = str(profile.get('account_name') or '').strip()
+            account_handle = str(profile.get('account_handle') or '').strip()
+            checked_at = float(profile.get('checked_at') or 0.0)
+            data_api_ok = profile.get('data_api_ok')
+            tv_api_ok = profile.get('tv_api_ok')
+            error = str(profile.get('error') or '').strip()
+            p_status = str(profile.get('status') or '')
+            p_premium = str(profile.get('premium') or 'unverified')
+
+            if account_name and account_handle and account_handle.lower() not in account_name.lower():
+                identity = '%s (%s)' % (account_name, account_handle)
+            elif account_name or account_handle:
+                identity = account_name or account_handle
+            else:
+                identity = 'Google TV OAuth'
+            status_label = 'Signed in — %s' % identity
+
+            checked_str = _fmt_timestamp(checked_at)
+            if p_status == 'valid':
+                validity = 'valid'
+                validity_label = ('Valid (verified %s)' % checked_str) if checked_str else 'Valid (verified)'
+            elif p_status == 'partial':
+                validity = 'partial'
+                validity_label = 'TV API ok — Data API v3 error (check details)'
+            elif p_status == 'error':
+                validity = 'error'
+                validity_label = 'Check failed (%s)' % _short_error(error or 'network or API error', 48)
+            else:
+                validity = 'unverified'
+                validity_label = 'Stored session (run Verify sign-in)'
+
+            if p_premium == 'yes':
+                premium = 'yes'
+                premium_label = 'Premium detected (streams stay standard tier)'
+            elif p_premium == 'no':
+                premium = 'no'
+                premium_label = 'Standard account (no YouTube Premium)'
+            elif p_status in ('valid', 'partial'):
+                premium = 'unknown'
+                premium_label = 'Not reported by TV API (streams stay standard tier)'
+            else:
+                premium = 'unverified'
+                premium_label = 'Not checked — run Verify sign-in'
+
+        return {
+            'signed_in': signed_in,
+            'oauth_configured': oauth_configured,
+            'has_credentials': has_credentials,
+            'credential_state': cred_state,
+            'client_id_hint': cid_hint,
+            'account_name': account_name,
+            'account_handle': account_handle,
+            'validity': validity,
+            'premium': premium,
+            'checked_at': checked_at,
+            'data_api_ok': data_api_ok,
+            'tv_api_ok': tv_api_ok,
+            'error': error,
+            'status_label': status_label,
+            'method_label': method_label,
+            'validity_label': validity_label,
+            'premium_label': premium_label,
+            'quality_label': quality_label,
+        }
+
+    def sync_auth_settings(self, now=None):
+        """Write read-only account status indicators to Kodi settings only when values change."""
+        summary = self.get_auth_summary(now=now)
+        updates = (
+            ('auth_status', summary['status_label']),
+            ('auth_method', summary['method_label']),
+            ('auth_validity', summary['validity_label']),
+            ('auth_premium', summary['premium_label']),
+            ('auth_quality', summary['quality_label']),
+            ('auth_is_signed_in', 'true' if summary['signed_in'] else 'false'),
+            ('auth_has_credentials', 'true' if summary['has_credentials'] else 'false'),
+        )
+        changed = False
+        for key, value in updates:
+            if self._set_if_changed(key, value):
+                changed = True
+        return changed
+
+    def auth_verification_stale(self, now=None):
+        """Return True when signed in and live verification is missing or older than AUTH_VERIFY_TTL."""
+        if not self._oauth_signed_in(now=now):
+            return False
+        profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
+        if not isinstance(profile, dict) or not profile.get('checked_at'):
+            return True
+        ts = time.time() if now is None else now
+        return (ts - float(profile.get('checked_at') or 0.0)) >= AUTH_VERIFY_TTL
+
+    def verify_account(self, now=None):
+        """Verify stored OAuth session live against Data API v3 and TVHTML5, then sync settings."""
+        ts = time.time() if now is None else now
+        if not self._oauth_signed_in(now=ts):
+            if self._oauth_has_expired_token(now=ts):
+                self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+                    'status': 'invalid',
+                    'checked_at': ts,
+                    'error': 'Access token expired and no refresh token is stored.',
+                })
+            else:
+                self.store.delete_kv(AUTH_PROFILE_KV_KEY)
+            self.sync_auth_settings(now=ts)
+            return self.get_auth_summary(now=ts)
+
+        get_token = getattr(self.oauth, 'get_access_token', None)
+        token = None
+        if callable(get_token):
+            try:
+                token = get_token(now=ts)
+            except Exception as exc:
+                self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+                    'status': 'error',
+                    'checked_at': ts,
+                    'error': str(exc),
+                })
+                self.sync_auth_settings(now=ts)
+                return self.get_auth_summary(now=ts)
+            if not token:
+                self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+                    'status': 'invalid',
+                    'checked_at': ts,
+                    'error': 'Session revoked or expired (invalid_grant). Sign in again.',
+                })
+                self.sync_auth_settings(now=ts)
+                return self.get_auth_summary(now=ts)
+
+        def _probe_data_api(tok):
+            fn = getattr(self.oauth, 'get_channel_info', None)
+            if not callable(fn):
+                return True, {}, ''
+            try:
+                return True, fn(access_token=tok) or {}, ''
+            except Exception as exc:
+                return False, {'http_status': getattr(exc, 'status', 0)}, str(exc)
+
+        data_ok, channel_info, data_err = _probe_data_api(token)
+        if (not data_ok) and channel_info.get('http_status') == 401 and callable(get_token):
+            try:
+                refreshed = get_token(now=ts, force_refresh=True)
+            except Exception as exc:
+                refreshed = None
+                data_err = str(exc)
+            if not refreshed:
+                self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+                    'status': 'invalid',
+                    'checked_at': ts,
+                    'error': 'Session rejected by Google (401). Sign in again.',
+                })
+                self.sync_auth_settings(now=ts)
+                return self.get_auth_summary(now=ts)
+            token = refreshed
+            data_ok, channel_info, data_err = _probe_data_api(token)
+
+        tv_ok = False
+        tv_info = {}
+        tv_err = ''
+        tv_fn = getattr(self.client, 'get_account_info', None)
+        if callable(tv_fn):
+            try:
+                tv_info = tv_fn(access_token=token) or {}
+                tv_ok = True
+            except Exception as exc:
+                tv_err = str(exc)
+
+        if data_ok and tv_ok:
+            status = 'valid'
+            err = ''
+        elif tv_ok and not data_ok:
+            status = 'partial'
+            err = data_err
+        elif data_ok and not tv_ok:
+            status = 'valid'
+            err = tv_err
+        else:
+            status = 'error'
+            err = data_err or tv_err or 'Verification failed'
+
+        account_name = str(tv_info.get('name') or channel_info.get('title') or '').strip()
+        account_handle = str(tv_info.get('handle') or channel_info.get('handle') or '').strip()
+        premium = str(tv_info.get('premium') or 'unknown') if tv_ok else 'unknown'
+
+        self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+            'status': status,
+            'checked_at': ts,
+            'account_name': account_name,
+            'account_handle': account_handle,
+            'channel_id': str(channel_info.get('channel_id') or ''),
+            'premium': premium,
+            'data_api_ok': bool(data_ok),
+            'tv_api_ok': bool(tv_ok),
+            'error': err,
+        })
+        self.sync_auth_settings(now=ts)
+        return self.get_auth_summary(now=ts)
+
+    def format_account_report(self, summary=None):
+        """Format a clear plain-English account and quality report for Kodi textviewer."""
+        s = summary or self.get_auth_summary()
+        lines = [
+            '[B]Account & Authentication[/B]',
+            'Status: %s' % s['status_label'],
+            'Method & Credentials: %s' % s['method_label'],
+        ]
+        if s.get('client_id_hint'):
+            lines.append('Client ID: %s (Client Secret stored in private 0600 file)' % s['client_id_hint'])
+        lines.append('Session Check: %s' % s['validity_label'])
+        if s.get('signed_in') and s.get('checked_at'):
+            data_state = 'OK' if s.get('data_api_ok') else ('Error' if s.get('data_api_ok') is False else 'Not checked')
+            tv_state = 'OK' if s.get('tv_api_ok') else ('Error' if s.get('tv_api_ok') is False else 'Not checked')
+            lines.append('API Checks: YouTube Data API v3 = %s · TVHTML5 = %s' % (data_state, tv_state))
+        if s.get('error'):
+            lines.append('Last Error: %s' % s['error'])
+        lines.append('YouTube Premium: %s' % s['premium_label'])
+        lines.append('')
+        lines.append('[B]Active Playback Quality[/B]')
+        lines.append('Current Tier: %s' % s['quality_label'])
+        lines.append('Audio Streams: Opus up to ~165 kbps VBR (itag 251) or AAC ~131 kbps (itag 140), ad-free.')
+        lines.append('Video Streams: Up to 4K60 / HDR10 DASH with SponsorBlock (when video mode is active).')
+        lines.append('Premium Audio Note: YTM4K plays signed-out direct streams. YouTube Music Premium 256 kbps streams (itag 141 / 774) are not used even when signed in with Premium.')
+        lines.append('')
+        lines.append('[B]Features Active Now[/B]')
+        lines.append('- Catalog search, Charts, New Releases, Moods & Genres, Radio mixes, Synced lyrics')
+        lines.append('- Local Favorites, Local Playlists, Local Listen History, Quick Picks, Listen Again')
+        lines.append('- Web-Cast remote, LAN multi-room switcher, and DIAL / TV-code casting')
+        if s.get('signed_in'):
+            lines.append('- Cloud Liked Songs, Library Playlists, Library Albums, and Library Artists')
+            lines.append('- Private playlists and Like / Unlike sync back to YouTube Music')
+        else:
+            lines.append('')
+            lines.append('[B]Unlocked By Signing In (Optional)[/B]')
+            lines.append('- Cloud Liked Songs, Library Playlists, Library Albums, and Library Artists')
+            lines.append('- Private playlists and Like / Unlike sync back to YouTube Music')
+        return '\n'.join(lines)
+
+    def format_auth_guide(self, summary=None):
+        """Format a side-by-side explanation of Signed-Out vs Google TV OAuth vs Premium."""
+        s = summary or self.get_auth_summary()
+        lines = [
+            'Current State: %s' % s['status_label'],
+            'Active Quality: %s' % s['quality_label'],
+            '',
+            '[B]Signed-Out Mode (Default — Zero Setup)[/B]',
+            '- Full YouTube Music catalog: Search, Charts, New Releases, Moods & Genres, Artist All Tracks, and Radio mixes.',
+            '- Personal features stored locally on Kodi: Favorites, Local Playlists, Listen History, Quick Picks, and Listen Again.',
+            '- Synced lyrics, Web-Cast phone remote, LAN multi-room switcher, and phone casting (DIAL / TV code).',
+            '- Ad-free playback: Opus up to ~165 kbps VBR or AAC ~131 kbps audio, and up to 4K60 / HDR10 DASH music videos.',
+            '',
+            '[B]Signed-In Mode (Google TV OAuth — Optional)[/B]',
+            '- Adds your cloud Liked Songs (merged with local favorites).',
+            '- Adds your cloud Library Playlists, Library Albums, and Library Artists & Subscriptions.',
+            '- Allows playback of private YouTube playlists via YouTube Data API v3.',
+            '- Syncs Like and Unlike actions back to YouTube Music and seeds Quick Picks from Liked Songs.',
+            '- Trade-off: Requires creating a personal Google Cloud "TVs and Limited Input devices" OAuth Client ID and Client Secret with YouTube Data API v3 enabled.',
+            '',
+            '[B]What Signing In Does NOT Change[/B]',
+            '- Stream quality is identical signed out and signed in (Opus ~165 kbps / AAC ~131 kbps audio, up to 4K60 video).',
+            '- Playback always uses signed-out direct-URL player clients without ads. YouTube Music Premium 256 kbps audio (itag 141 / 774) is not used.',
+            '- Catalog search and browse still use signed-out WEB_REMIX because Google blocks OAuth bearer tokens on WEB_REMIX.',
+        ]
+        return '\n'.join(lines)
 
     # --- Catalog & Dynamic Home ---
 
@@ -381,6 +824,7 @@ class YTMController(object):
         old_mode = self.playback_mode()
         new_mode = normalize_playback_mode(mode)
         self.set_setting('playback_mode', new_mode)
+        self.sync_auth_settings()
         if self.home_win is not None:
             self.home_win.setProperty('YTM4K.PlaybackMode', new_mode)
         if reopen:
@@ -528,12 +972,27 @@ class YTMController(object):
         creds['client_id'] = client_id
         creds['client_secret'] = client_secret
         self.store.save_oauth(creds)
+        self.store.delete_kv(AUTH_PROFILE_KV_KEY)
         # Never write client_secret into Kodi's non-0600 settings.xml.
         self.set_setting('oauth_client_id', client_id)
         self.set_setting('oauth_client_secret', '')
         self.oauth._client_id = client_id
         self.oauth._client_secret = client_secret
+        self.sync_auth_settings()
         return {'ok': True, 'oauth_configured': True}
+
+    def clear_oauth_credentials(self):
+        self.store.clear_oauth()
+        self.store.delete_kv(AUTH_PROFILE_KV_KEY)
+        self.store.cache_delete('home:')
+        self.set_setting('oauth_client_id', '')
+        self.set_setting('oauth_client_secret', '')
+        if hasattr(self.oauth, '_client_id'):
+            self.oauth._client_id = ''
+        if hasattr(self.oauth, '_client_secret'):
+            self.oauth._client_secret = ''
+        self.sync_auth_settings()
+        return {'ok': True, 'oauth_configured': False, 'signed_in': False}
 
     def start_oauth_device_flow(self):
         return self.oauth.start_device_flow()
@@ -545,12 +1004,19 @@ class YTMController(object):
         status = res.get('status') or 'pending'
         if status == 'ok':
             self.store.cache_delete('home:')
+            try:
+                self.verify_account()
+            except Exception as exc:
+                self._log('Post-sign-in account verify failed: %s' % exc)
+                self.sync_auth_settings()
         # Never expose access_token or refresh_token over LAN HTTP.
         return {'status': status}
 
     def sign_out_oauth(self):
         self.oauth.sign_out()
+        self.store.delete_kv(AUTH_PROFILE_KV_KEY)
         self.store.cache_delete('home:')
+        self.sync_auth_settings()
         return {'ok': True, 'signed_in': False}
 
     def update_settings(self, data):
@@ -560,4 +1026,5 @@ class YTMController(object):
             self.set_playback_mode(data['playback_mode'], reopen=False)
         if data.get('audio_codec') in ('opus', 'aac'):
             self.set_setting('audio_codec', data['audio_codec'])
+        self.sync_auth_settings()
         return self.get_setup_status()

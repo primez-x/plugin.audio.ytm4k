@@ -178,16 +178,28 @@
     </div>
 
     <div class="card">
-      <h3 style="margin-top:0">2. Google TV OAuth (Liked Songs, Playlists, Library)</h3>
-      <p class="sub">Works signed out without OAuth. Add a Google Cloud "TVs and Limited Input devices" OAuth client (YouTube Data API v3 enabled) to connect your personal library from your phone.</p>
-      <div id="oauthStatus" class="sub" style="margin-bottom:8px"></div>
+      <h3 style="margin-top:0">2. Account &amp; Authentication (Google TV OAuth)</h3>
+      <div id="oauthStatus" class="card" style="background:var(--bg);margin-bottom:10px;padding:10px">
+        <div class="kv-row" style="margin:4px 0"><span class="sub">Sign-in status</span><strong id="stAuthStatus">Signed out</strong></div>
+        <div class="kv-row" style="margin:4px 0"><span class="sub">Method &amp; credentials</span><span id="stAuthMethod" class="sub">Signed-out mode</span></div>
+        <div class="kv-row" style="margin:4px 0"><span class="sub">Session check</span><span id="stAuthValidity" class="sub">Signed out</span></div>
+        <div class="kv-row" style="margin:4px 0"><span class="sub">YouTube Premium</span><span id="stAuthPremium" class="sub">Not signed in</span></div>
+        <div class="kv-row" style="margin:4px 0"><span class="sub">Active stream quality</span><span id="stAuthQuality" class="sub">Opus ~165 kbps · Ad-free</span></div>
+        <div id="stAuthError" class="sub hidden" style="color:var(--warn);margin-top:6px"></div>
+      </div>
+      <p class="sub" style="white-space:normal;margin-top:0">
+        <strong>Signed-out mode</strong> plays the same ad-free audio (~165 kbps Opus / ~131 kbps AAC) and up to 4K60 DASH video with local Favorites, Playlists, and History.
+        <strong>Google TV OAuth</strong> is optional: signing in adds cloud Liked Songs, Library Playlists/Albums/Artists, private playlists, and Like sync. Even with YouTube Premium, playback uses signed-out direct streams (not 256 kbps Premium itag 141/774).
+      </p>
       <div style="display:grid;gap:8px;max-width:460px">
         <input id="oauthClientId" type="text" placeholder="Google OAuth Client ID">
-        <input id="oauthClientSecret" type="password" placeholder="Google OAuth Client Secret">
+        <input id="oauthClientSecret" type="password" placeholder="Google OAuth Client Secret (stored privately on Kodi)">
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button id="saveOauthBtn">Save Client ID &amp; Secret</button>
           <button class="primary" id="startOauthBtn">Sign In with Google</button>
+          <button id="verifyOauthBtn">Verify Sign-In</button>
           <button id="logoutOauthBtn">Sign Out</button>
+          <button id="clearOauthBtn">Clear Saved Credentials</button>
         </div>
       </div>
       <div id="oauthFlowBox" class="hidden" style="margin-top:12px">
@@ -607,9 +619,21 @@
       if (storedPin && !$('setupPinInput').value) $('setupPinInput').value = storedPin;
       $('setupRoomName').value = st.room_name || '';
       $('setupMode').value = st.playback_mode || 'audio_only';
-      $('oauthStatus').textContent = st.signed_in
-        ? 'Connected via Google TV OAuth.'
-        : (st.oauth_configured ? 'Client ID saved. Click Sign In with Google.' : 'Not configured (running in signed-out mode).');
+      $('stAuthStatus').textContent = st.status_label || (st.signed_in ? 'Signed in' : 'Signed out');
+      $('stAuthMethod').textContent = st.method_label || (st.oauth_configured ? 'Google TV OAuth' : 'Signed-out mode');
+      $('stAuthValidity').textContent = st.validity_label || (st.signed_in ? 'Stored session' : 'Signed out');
+      $('stAuthPremium').textContent = st.premium_label || 'Not signed in';
+      $('stAuthQuality').textContent = st.quality_label || 'Audio: Opus ~165 kbps · Ad-free';
+      const errEl = $('stAuthError');
+      if (st.error) {
+        errEl.textContent = 'Last check detail: ' + st.error;
+        errEl.classList.remove('hidden');
+      } else {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+      }
+      $('logoutOauthBtn').disabled = !st.signed_in;
+      $('clearOauthBtn').disabled = !st.has_credentials;
     } catch (e) {
       toast(e.message);
     }
@@ -619,8 +643,17 @@
     lastStatus = st || {};
     $('roomTitle').textContent = st.room_name || 'Kodi';
     const ab = $('authBadge');
-    ab.textContent = st.signed_in ? 'OAuth Connected' : 'Signed Out';
-    ab.className = 'badge ' + (st.signed_in ? 'ok' : '');
+    if (st.signed_in) {
+      const who = st.account_name || st.account_handle || 'OAuth';
+      ab.textContent = 'Signed in · ' + who;
+      ab.className = 'badge ' + (st.auth_validity === 'error' || st.auth_validity === 'partial' ? 'warn' : 'ok');
+    } else if (st.auth_validity === 'invalid') {
+      ab.textContent = 'Session Expired';
+      ab.className = 'badge warn';
+    } else {
+      ab.textContent = 'Signed Out';
+      ab.className = 'badge';
+    }
 
     $('npTitle').textContent = st.title || 'Not playing';
     $('npSub').textContent = st.artist ? (st.artist + (st.album ? ' • ' + st.album : '')) : 'Select a track or cast a URL';
@@ -785,7 +818,9 @@
       toast(e.message);
     }
   };
+  $('verifyOauthBtn').onclick = () => postJson('/api/setup/oauth/verify', {}).then((r) => { toast(r.validity_label || 'Status updated'); loadSetup(); }).catch(e => toast(e.message));
   $('logoutOauthBtn').onclick = () => postJson('/api/setup/oauth/logout', {}).then(() => { toast('Signed out'); loadSetup(); }).catch(e => toast(e.message));
+  $('clearOauthBtn').onclick = () => postJson('/api/setup/oauth/clear', {}).then(() => { $('oauthClientId').value = ''; $('oauthClientSecret').value = ''; toast('Saved credentials cleared'); loadSetup(); }).catch(e => toast(e.message));
   $('getLoungeCodeBtn').onclick = async () => {
     try {
       const r = await api('/api/lounge/code?refresh=1');

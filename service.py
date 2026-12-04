@@ -80,7 +80,6 @@ class YTMService(object):
         self._sync_workers = bool(sync_workers)
 
         self.store = store or store_mod.Store(self.profile_dir)
-        self._migrate_gui_secret()
         self.oauth = oauth or oauth_mod.OAuthManager(
             self.store,
             client_id=self._setting('oauth_client_id', ''),
@@ -102,6 +101,7 @@ class YTMService(object):
             home_win=self.home,
             log=self._log,
         )
+        self._migrate_gui_secret()
         self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
         self.proxy = None
         self.http_server = None
@@ -127,14 +127,8 @@ class YTMService(object):
         self._lounge_idle_ticks = 0
 
     def _migrate_gui_secret(self):
-        cid = self._setting('oauth_client_id', '')
-        sec = self._setting('oauth_client_secret', '')
-        if cid and sec:
-            creds = self.store.load_oauth()
-            creds['client_id'] = cid
-            creds['client_secret'] = sec
-            self.store.save_oauth(creds)
-            self._set_setting('oauth_client_secret', '')
+        self.ctrl.migrate_gui_credentials()
+        self.ctrl.sync_auth_settings()
 
     def _log(self, msg, level=None):
         lvl = self.xbmc.LOGINFO if level is None else level
@@ -232,6 +226,14 @@ class YTMService(object):
     def start_subsystems(self):
         self.store.cache_prune()
         self.manifests.prune()
+        self.ctrl.sync_auth_settings()
+        if self.ctrl.auth_verification_stale():
+            def _verify_worker():
+                try:
+                    self.ctrl.verify_account()
+                except Exception as exc:
+                    self._log('Background account verification failed: %s' % exc, self.xbmc.LOGWARNING)
+            self._spawn(_verify_worker, 'ytm4k-auth-verify')
         self._net_snapshot = self._network_snapshot()
 
         if self.proxy is None:
@@ -616,7 +618,6 @@ class YTMService(object):
 
             def onSettingsChanged(self):
                 service_self._migrate_gui_secret()
-                service_self.oauth._client_id = service_self._setting('oauth_client_id', '')
                 room = service_self.ctrl.room_name()
                 if service_self.http_server is not None:
                     service_self.http_server.room_name = room

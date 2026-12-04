@@ -36,20 +36,106 @@
             </group>
         </category>
 
-        <category id="account" label="32002" help="">
-            <group id="1" label="">
+        <category id="account" label="32002" help="32220">
+            <group id="1" label="32200">
+                <setting id="auth_status" type="string" label="32203" help="">
+                    <level>0</level>
+                    <default>Signed out</default>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="edit" format="string">
+                        <heading>32203</heading>
+                    </control>
+                </setting>
+                <setting id="auth_method" type="string" label="32204" help="">
+                    <level>0</level>
+                    <default>Signed-out mode (no OAuth client)</default>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="edit" format="string">
+                        <heading>32204</heading>
+                    </control>
+                </setting>
+                <setting id="auth_validity" type="string" label="32205" help="">
+                    <level>0</level>
+                    <default>Signed out (cloud library off)</default>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="edit" format="string">
+                        <heading>32205</heading>
+                    </control>
+                </setting>
+                <setting id="auth_premium" type="string" label="32206" help="">
+                    <level>0</level>
+                    <default>Not signed in (does not affect streams)</default>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="edit" format="string">
+                        <heading>32206</heading>
+                    </control>
+                </setting>
+                <setting id="auth_quality" type="string" label="32207" help="">
+                    <level>0</level>
+                    <default>Audio: Opus ~165 kbps · Ad-free (signed-out player)</default>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="edit" format="string">
+                        <heading>32207</heading>
+                    </control>
+                </setting>
+            </group>
+            <group id="2" label="32201">
+                <setting id="auth_verify" type="action" label="32208" help="32209">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/status)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
                 <setting id="oauth_sign_in" type="action" label="32020" help="32021">
                     <level>0</level>
                     <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/start)</data>
                     <constraints><allowempty>true</allowempty></constraints>
                     <control type="button" format="action"><close>true</close></control>
                 </setting>
-                <setting id="oauth_sign_out" type="action" label="32022" help="">
+                <setting id="oauth_sign_out" type="action" label="32022" help="32210">
                     <level>0</level>
                     <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/logout)</data>
                     <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition operator="is" setting="auth_is_signed_in">true</condition>
+                        </dependency>
+                    </dependencies>
                     <control type="button" format="action"><close>true</close></control>
                 </setting>
+                <setting id="auth_compare" type="action" label="32211" help="32212">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/guide)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>false</close></control>
+                </setting>
+            </group>
+            <group id="3" label="32202">
                 <setting id="oauth_client_id" type="string" label="32023" help="32024">
                     <level>0</level>
                     <default/>
@@ -58,7 +144,7 @@
                         <heading>32023</heading>
                     </control>
                 </setting>
-                <setting id="oauth_client_secret" type="string" label="32025" help="">
+                <setting id="oauth_client_secret" type="string" label="32025" help="32213">
                     <level>0</level>
                     <default/>
                     <constraints><allowempty>true</allowempty></constraints>
@@ -66,6 +152,43 @@
                         <heading>32025</heading>
                         <hidden>true</hidden>
                     </control>
+                </setting>
+                <setting id="auth_open_setup_qr" type="action" label="32214" help="32215">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/cast/setup_qr)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="auth_clear_credentials" type="action" label="32216" help="32217">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.audio.ytm4k/auth/clear_credentials)</data>
+                    <constraints><allowempty>true</allowempty></constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition operator="is" setting="auth_has_credentials">true</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="button" format="action"><close>true</close></control>
+                </setting>
+                <setting id="auth_is_signed_in" type="boolean" label="32218" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="auth_has_credentials" type="boolean" label="32219" help="">
+                    <level>0</level>
+                    <default>false</default>
+                    <dependencies>
+                        <dependency type="visible">
+                            <condition on="property" name="InfoBool">false</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="toggle"/>
                 </setting>
             </group>
         </category>

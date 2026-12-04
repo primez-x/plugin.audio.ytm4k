@@ -16,7 +16,7 @@ msgid "General"
 msgstr ""
 
 msgctxt "#32002"
-msgid "Account (Google TV OAuth)"
+msgid "Account & Authentication"
 msgstr ""
 
 msgctxt "#32003"
@@ -56,7 +56,7 @@ msgid "Sign in with Google TV OAuth"
 msgstr ""
 
 msgctxt "#32021"
-msgid "Opens a QR code and pairing code to sign in from your phone."
+msgid "Optional. Connects Liked Songs, Cloud Playlists, Library Albums & Artists, and Like sync. Opens a QR code and pairing code on your TV."
 msgstr ""
 
 msgctxt "#32022"
@@ -68,7 +68,7 @@ msgid "Google Cloud TV OAuth Client ID"
 msgstr ""
 
 msgctxt "#32024"
-msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the Web-Cast /setup page."
+msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the phone /setup page."
 msgstr ""
 
 msgctxt "#32025"
@@ -369,4 +369,92 @@ msgstr ""
 
 msgctxt "#32131"
 msgid "New Releases"
+msgstr ""
+
+msgctxt "#32132"
+msgid "Account Status"
+msgstr ""
+
+msgctxt "#32200"
+msgid "Account & Experience Status"
+msgstr ""
+
+msgctxt "#32201"
+msgid "Actions & Trade-Offs"
+msgstr ""
+
+msgctxt "#32202"
+msgid "Google Cloud TV OAuth Credentials"
+msgstr ""
+
+msgctxt "#32203"
+msgid "Sign-in status"
+msgstr ""
+
+msgctxt "#32204"
+msgid "Method & credentials"
+msgstr ""
+
+msgctxt "#32205"
+msgid "Session check"
+msgstr ""
+
+msgctxt "#32206"
+msgid "YouTube Premium"
+msgstr ""
+
+msgctxt "#32207"
+msgid "Active stream quality"
+msgstr ""
+
+msgctxt "#32208"
+msgid "Verify sign-in & view account details"
+msgstr ""
+
+msgctxt "#32209"
+msgid "Tests the stored OAuth session against YouTube, refreshes account name and Premium status, updates the status lines above, and opens a full summary."
+msgstr ""
+
+msgctxt "#32210"
+msgid "Removes OAuth tokens and switches back to signed-out mode. Keeps your saved OAuth Client ID, Client Secret, and local library."
+msgstr ""
+
+msgctxt "#32211"
+msgid "Signed-out vs Signed-in trade-offs"
+msgstr ""
+
+msgctxt "#32212"
+msgid "Opens a side-by-side comparison. Signed-out mode plays the same ad-free audio (~165 kbps Opus / ~131 kbps AAC) and 4K60 video; signing in adds Liked Songs, Cloud Playlists, and Library sync."
+msgstr ""
+
+msgctxt "#32213"
+msgid "After saving, YTM4K moves the secret into private 0600 storage (oauth_credentials.json) and clears this field for security. Check 'Method & credentials' above to confirm the secret is saved."
+msgstr ""
+
+msgctxt "#32214"
+msgid "Open phone setup QR code (/setup)"
+msgstr ""
+
+msgctxt "#32215"
+msgid "Opens a TV QR code so you can paste Client ID and Client Secret and complete Google sign-in from your phone browser."
+msgstr ""
+
+msgctxt "#32216"
+msgid "Clear saved OAuth Client ID & Secret"
+msgstr ""
+
+msgctxt "#32217"
+msgid "Deletes the saved Client ID, Client Secret, and sign-in tokens from private storage and returns to a clean signed-out setup."
+msgstr ""
+
+msgctxt "#32218"
+msgid "Signed-in state"
+msgstr ""
+
+msgctxt "#32219"
+msgid "Saved credentials state"
+msgstr ""
+
+msgctxt "#32220"
+msgid "View current sign-in state, credentials, YouTube Premium detection, active stream quality, and Signed-out vs Signed-in trade-offs."
 msgstr ""

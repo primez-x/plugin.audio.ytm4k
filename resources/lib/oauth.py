@@ -179,6 +179,34 @@ class OAuthManager(object):
         data = self._credentials()
         return bool(data.get('client_id') and data.get('client_secret'))
 
+    def credential_state(self):
+        """Return 'configured', 'missing_secret', 'missing_client_id', or 'none'."""
+        data = self._credentials()
+        has_id = bool(data.get('client_id'))
+        has_secret = bool(data.get('client_secret'))
+        if has_id and has_secret:
+            return 'configured'
+        if has_id:
+            return 'missing_secret'
+        if has_secret:
+            return 'missing_client_id'
+        return 'none'
+
+    def client_id_hint(self):
+        cid = str(self._credentials().get('client_id') or '').strip()
+        if not cid:
+            return ''
+        if len(cid) <= 18:
+            return cid
+        return '%s...%s' % (cid[:8], cid[-6:])
+
+    def has_expired_token(self, now=None):
+        data = self._credentials()
+        if data.get('refresh_token') or not data.get('access_token'):
+            return False
+        ts = time.time() if now is None else now
+        return float(data.get('expires_at') or 0) - REFRESH_MARGIN <= ts
+
     def is_signed_in(self, now=None):
         data = self._credentials()
         if data.get('refresh_token'):
@@ -229,12 +257,12 @@ class OAuthManager(object):
         ts = time.time() if now is None else now
         return {'status': 'ok', 'token': self._save_token(data, reply, ts)}
 
-    def get_access_token(self, now=None):
+    def get_access_token(self, now=None, force_refresh=False):
         """Return a token valid for over 60 s, refreshing when needed; None when signed out."""
         ts = time.time() if now is None else now
         data = self._credentials()
         token = data.get('access_token')
-        if token and float(data.get('expires_at') or 0) - REFRESH_MARGIN > ts:
+        if not force_refresh and token and float(data.get('expires_at') or 0) - REFRESH_MARGIN > ts:
             return token
         refresh_token = data.get('refresh_token')
         if not refresh_token:
@@ -249,6 +277,23 @@ class OAuthManager(object):
         if reply.get('error') or not reply.get('access_token'):
             raise OAuthError('Token refresh failed: %s' % _describe(reply))
         return self._save_token(data, reply, ts)['access_token']
+
+    def get_channel_info(self, access_token=None):
+        """Return signed-in YouTube channel identity via Data API v3, or {} if none."""
+        data = self._api('channels', {'part': 'snippet', 'mine': 'true'}, access_token)
+        items = data.get('items') or []
+        if not items or not isinstance(items[0], dict):
+            return {}
+        channel = items[0]
+        snippet = channel.get('snippet') or {}
+        handle = str(snippet.get('customUrl') or '').strip()
+        if handle and not handle.startswith('@'):
+            handle = '@' + handle
+        return {
+            'channel_id': str(channel.get('id') or '').strip(),
+            'title': str(snippet.get('title') or '').strip(),
+            'handle': handle,
+        }
 
     # --- Data API v3 ---
 
