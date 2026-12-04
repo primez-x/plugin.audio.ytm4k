@@ -241,15 +241,21 @@ class WebCastServer(object):
                     return False
                 return True
 
-            def _serve_index(self, head_only=False):
-                index_path = os.path.join(outer.web_dir, 'index.html')
+            def _serve_web_file(self, filename, missing_msg, head_only=False):
+                file_path = os.path.join(outer.web_dir, filename)
                 try:
-                    with open(index_path, 'rb') as fh:
+                    with open(file_path, 'rb') as fh:
                         body = fh.read()
                 except OSError:
-                    self._send_bytes(404, 'text/plain; charset=utf-8', b'Web-Cast UI missing', head_only=head_only)
+                    self._send_bytes(404, 'text/plain; charset=utf-8', missing_msg, head_only=head_only)
                     return
                 self._send_bytes(200, 'text/html; charset=utf-8', body, head_only=head_only)
+
+            def _serve_index(self, head_only=False):
+                self._serve_web_file('index.html', b'Web-Cast UI missing', head_only=head_only)
+
+            def _serve_auth(self, head_only=False):
+                self._serve_web_file('auth.html', b'Sign-in page missing', head_only=head_only)
 
             def _serve_sse(self):
                 self.close_connection = True
@@ -287,8 +293,11 @@ class WebCastServer(object):
                         return
                     outer.audio_proxy.serve_request(self, vid)
                     return
-                if path in ('/', '/setup'):
+                if path == '/':
                     self._serve_index(head_only=True)
+                    return
+                if path in ('/auth', '/setup'):
+                    self._serve_auth(head_only=True)
                     return
                 self._send_bytes(404, 'text/plain', b'', head_only=True)
 
@@ -337,8 +346,11 @@ class WebCastServer(object):
                     self._send_bytes(200, 'application/xml; charset=utf-8', xml)
                     return
 
-                if path in ('/', '/setup'):
+                if path == '/':
                     self._serve_index()
+                    return
+                if path in ('/auth', '/setup'):
+                    self._serve_auth()
                     return
 
                 if path == '/api/events':

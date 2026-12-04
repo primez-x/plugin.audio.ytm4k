@@ -68,7 +68,7 @@ msgid "Google Cloud TV OAuth Client ID"
 msgstr ""
 
 msgctxt "#32024"
-msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the phone /setup page."
+msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the phone /auth page."
 msgstr ""
 
 msgctxt "#32025"
@@ -432,11 +432,11 @@ msgid "After saving, YTM4K moves the secret into private 0600 storage (oauth_cre
 msgstr ""
 
 msgctxt "#32214"
-msgid "Open phone setup QR code (/setup)"
+msgid "Open phone sign-in QR code (/auth)"
 msgstr ""
 
 msgctxt "#32215"
-msgid "Opens a TV QR code so you can paste Client ID and Client Secret and complete Google sign-in from your phone browser."
+msgid "Opens a TV QR code to a minimal phone sign-in page where you paste Client ID and Client Secret and complete Google sign-in."
 msgstr ""
 
 msgctxt "#32216"

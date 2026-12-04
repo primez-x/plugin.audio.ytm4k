@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.2.0" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.3.0" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,11 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.2.0
+        <news>v0.3.0
+- Replace the full Web-Cast dashboard redirect on sign-in with a minimal standalone /auth phone page (single Save &amp; Continue button, one-tap Google Sign-In link with pre-filled code, and instant close message on completion).
+- Upgrade TV sign-in to an opaque dark-card QR dialog that links directly to google.com/device with the code pre-filled and closes automatically once Google approves (or once the phone finishes first-time /auth setup).
+
+v0.2.0
 - Redesign Account &amp; Authentication settings with live read-only indicators for sign-in state and account name, OAuth credential status, session verification, YouTube Premium detection, and active audio/video quality tier.
 - Add Verify sign-in &amp; view account details (live Data API v3 + TVHTML5 check), Signed-out vs Signed-in trade-offs guide, phone /setup QR shortcut, conditional Sign out and Clear saved credentials actions, and matching status on Web-Cast /setup and the root menu.
 - Fix OAuth credential migration so a Client Secret entered in Kodi settings always moves to 0600 storage even when the Client ID already exists only in oauth_credentials.json.

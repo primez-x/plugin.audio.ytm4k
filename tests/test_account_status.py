@@ -559,6 +559,169 @@ class WebCastAuthEndpointsTests(unittest.TestCase):
         finally:
             _NETWORK_GUARD.start()
 
+    def test_auth_and_setup_serve_minimal_page_without_dashboard(self):
+        _NETWORK_GUARD.stop()
+        try:
+            for route in ('/auth', '/setup'):
+                with urllib.request.urlopen(self.base + route) as resp:
+                    self.assertEqual(resp.status, 200)
+                    html = resp.read().decode('utf-8')
+                    self.assertIn('Sign in to YouTube Music', html)
+                    self.assertNotIn('tab-home', html)
+                    self.assertNotIn('now-bar', html)
+                head_req = urllib.request.Request(self.base + route, method='HEAD')
+                with urllib.request.urlopen(head_req) as resp:
+                    self.assertEqual(resp.status, 200)
+        finally:
+            _NETWORK_GUARD.start()
+
+
+class StreamlinedTvQrSignInTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _build_env(self, oauth_data=None, post_form=None):
+        addon, xbmc, xbmcgui, xbmcplugin, xbmcvfs = _install_kodi_stubs(self.tmp.name, {})
+        xbmcgui.Dialog.notifications = []
+        xbmcgui.Dialog.texts = []
+        refreshed = []
+        xbmc.executebuiltin = lambda cmd: refreshed.append(cmd)
+        opened_dialogs = []
+
+        class _FakeControl(object):
+            def __init__(self, *args, **kwargs):
+                self.args = args
+                self.kwargs = kwargs
+                self.text = args[4] if len(args) > 4 else ''
+
+            def setLabel(self, text):
+                self.text = text
+
+        class _FakeWindowDialog(object):
+            def __init__(self):
+                self.controls = []
+                self.closed = False
+                self._close_event = None
+                opened_dialogs.append(self)
+
+            def addControl(self, ctrl):
+                self.controls.append(ctrl)
+
+            def setFocus(self, _ctrl):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            def doModal(self):
+                # Give background poll thread up to 2s to auto-close the dialog
+                import time as _t
+                deadline = _t.time() + 2.0
+                while not self.closed and _t.time() < deadline:
+                    _t.sleep(0.01)
+
+        xbmcgui.WindowDialog = _FakeWindowDialog
+        xbmcgui.ControlLabel = _FakeControl
+        xbmcgui.ControlImage = _FakeControl
+        xbmcgui.ControlButton = _FakeControl
+
+        store = store_mod.Store(self.tmp.name)
+        if oauth_data:
+            store.save_oauth(oauth_data)
+        mgr = oauth.OAuthManager(
+            store,
+            post_form=post_form or (lambda url, fields: {}),
+            get_json=lambda url, headers, method='GET', body=None: {'items': []},
+        )
+        client = innertube.YTMClient(
+            oauth=mgr,
+            opener=lambda url, data, headers, timeout: json.dumps(
+                _tv_menu_response('Matt', '@matt', premium_mode='premium')
+            ).encode('utf-8'),
+        )
+        sys.modules.pop('plugin', None)
+        plugin_mod = importlib.import_module('plugin')
+        plug = plugin_mod.YTMPlugin(
+            addon=addon,
+            xbmc_mod=xbmc,
+            xbmcgui_mod=xbmcgui,
+            xbmcplugin_mod=xbmcplugin,
+            xbmcvfs_mod=xbmcvfs,
+            store=store,
+            oauth=mgr,
+            client=client,
+            home_win=xbmcgui.Window(10000),
+        )
+        return plug, xbmcgui, opened_dialogs, refreshed, addon
+
+    def test_configured_auth_start_shows_google_qr_and_auto_closes_on_approval(self):
+        replies = [
+            {
+                'device_code': 'dc-1',
+                'user_code': 'WXYZ-1234',
+                'verification_url': 'https://www.google.com/device',
+                'expires_in': 300,
+                'interval': 1,
+            },
+            {'error': 'authorization_pending'},
+            {'access_token': 'tok-new', 'refresh_token': 'ref-new', 'expires_in': 3600, 'token_type': 'Bearer'},
+        ]
+
+        def fake_post(url, fields):
+            return replies.pop(0)
+
+        plug, xbmcgui, dialogs, refreshed, addon = self._build_env(
+            oauth_data={'client_id': 'cid', 'client_secret': 'sec'},
+            post_form=fake_post,
+        )
+        # Speed up polling wait inside test
+        plug._auth_poll_step = 0.01
+        plug.dispatch('plugin://plugin.audio.ytm4k/auth/start', 1)
+
+        self.assertEqual(len(dialogs), 1)
+        self.assertTrue(dialogs[0].closed)
+        all_text = ' '.join(str(c.text) for c in dialogs[0].controls)
+        self.assertIn('WXYZ-1234', all_text)
+        self.assertIn('google.com/device', all_text)
+        self.assertTrue(plug.oauth.is_signed_in())
+        self.assertEqual(addon.getSetting('auth_is_signed_in'), 'true')
+        self.assertIn('Container.Refresh', refreshed)
+        self.assertTrue(any('Matt' in str(n[1]) for n in xbmcgui.Dialog.notifications))
+
+    def test_unconfigured_auth_start_points_to_auth_page_and_auto_closes_when_phone_completes(self):
+        plug, xbmcgui, dialogs, refreshed, addon = self._build_env(oauth_data=None)
+        plug._auth_poll_step = 0.01
+
+        import threading
+
+        def simulate_phone_signin():
+            import time as _t
+            _t.sleep(0.05)
+            plug.store.save_oauth({
+                'client_id': 'cid-phone',
+                'client_secret': 'sec-phone',
+                'access_token': 'tok-phone',
+                'refresh_token': 'ref-phone',
+                'expires_at': 9999999999.0,
+            })
+
+        t = threading.Thread(target=simulate_phone_signin, daemon=True)
+        t.start()
+        plug.dispatch('plugin://plugin.audio.ytm4k/auth/start', 1)
+        t.join(timeout=2.0)
+
+        self.assertEqual(len(dialogs), 1)
+        self.assertTrue(dialogs[0].closed)
+        all_text = ' '.join(str(c.text) for c in dialogs[0].controls)
+        self.assertIn('/auth?pin=', all_text)
+        self.assertNotIn('/setup?pin=', all_text)
+        self.assertTrue(plug.oauth.is_signed_in())
+        self.assertEqual(addon.getSetting('auth_is_signed_in'), 'true')
+        self.assertIn('Container.Refresh', refreshed)
+
 
 if __name__ == '__main__':
     unittest.main()

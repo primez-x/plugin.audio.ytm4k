@@ -14,9 +14,12 @@
 import hashlib
 import json
 import os
+import struct
 import sys
+import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
+import zlib
 
 import xbmc
 import xbmcaddon
@@ -61,8 +64,39 @@ def _hdr_enabled(addon, xbmc_mod):
     return _kodi_major(xbmc_mod) >= 22 and bool(xbmc_mod.getInfoLabel('System.SupportedHDRTypes'))
 
 
-def _show_qr_dialog(xbmcgui_mod, profile_dir, title, subtitle, url_text, code_text=''):
-    """Display a native Kodi dialog with a unique pure-Python QR PNG (avoids texture cache hits)."""
+def _ensure_solid_png(path, rgba):
+    """Write a 1x1 solid RGBA PNG once for opaque Kodi dialog backdrops."""
+    if os.path.exists(path):
+        return path
+    def _chunk(tag, data):
+        return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
+    raw_scanline = b'\x00' + bytes(rgba)
+    png = b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', zlib.compress(raw_scanline)) + _chunk(b'IEND', b'')
+    try:
+        with open(path, 'wb') as fh:
+            fh.write(png)
+        return path
+    except OSError:
+        return ''
+
+
+def _show_qr_dialog(
+    xbmcgui_mod,
+    profile_dir,
+    title,
+    subtitle,
+    url_text,
+    code_text='',
+    display_url='',
+    status_text='',
+    button_label='Close',
+    poll_fn=None,
+    poll_interval=2.0,
+    poll_step=0.25,
+    timeout_sec=300.0,
+):
+    """Display a native Kodi QR dialog with optional live background polling and auto-close."""
     digest = hashlib.sha1(url_text.encode('utf-8')).hexdigest()[:10]
     qr_path = os.path.join(profile_dir, 'qr_%s.png' % digest)
     try:
@@ -76,38 +110,110 @@ def _show_qr_dialog(xbmcgui_mod, profile_dir, title, subtitle, url_text, code_te
     except Exception:
         qr_path = ''
 
+    dim_path = _ensure_solid_png(os.path.join(profile_dir, 'ui_dim.png'), (0, 0, 0, 190))
+    card_path = _ensure_solid_png(os.path.join(profile_dir, 'ui_card.png'), (20, 22, 30, 245))
+    shown_url = display_url or url_text
+    outcome = {'status': 'closed', 'error': ''}
+    stop_event = threading.Event()
+
     class QRDialog(xbmcgui_mod.WindowDialog):
         def __init__(self):
             super(QRDialog, self).__init__()
-            # Centered dark backdrop card (1280x720 virtual coordinate space)
-            self.addControl(xbmcgui_mod.ControlLabel(240, 70, 800, 45, '[B]%s[/B]' % title, alignment=2))
-            self.addControl(xbmcgui_mod.ControlLabel(180, 120, 920, 40, subtitle, alignment=2))
+            # Full-screen dim overlay and centered opaque card (1280x720 virtual coordinates)
+            if dim_path:
+                self.addControl(xbmcgui_mod.ControlImage(0, 0, 1280, 720, dim_path))
+            if card_path:
+                self.addControl(xbmcgui_mod.ControlImage(190, 45, 900, 630, card_path))
+            self.addControl(xbmcgui_mod.ControlLabel(220, 65, 840, 42, '[B]%s[/B]' % title, alignment=2))
+            self.addControl(xbmcgui_mod.ControlLabel(210, 110, 860, 40, subtitle, alignment=2))
             if qr_path and os.path.exists(qr_path):
-                self.addControl(xbmcgui_mod.ControlImage(490, 175, 300, 300, qr_path))
+                self.addControl(xbmcgui_mod.ControlImage(490, 160, 300, 300, qr_path))
             if code_text:
-                self.addControl(xbmcgui_mod.ControlLabel(240, 495, 800, 45, '[B]%s[/B]' % code_text, alignment=2))
-            self.addControl(xbmcgui_mod.ControlLabel(180, 550, 920, 40, url_text, alignment=2))
-            btn = xbmcgui_mod.ControlButton(540, 610, 200, 48, 'Close')
+                self.addControl(xbmcgui_mod.ControlLabel(220, 472, 840, 42, '[B]%s[/B]' % code_text, alignment=2))
+            self.addControl(xbmcgui_mod.ControlLabel(210, 518, 860, 34, shown_url, alignment=2))
+            self.status_ctrl = None
+            if status_text or poll_fn is not None:
+                self.status_ctrl = xbmcgui_mod.ControlLabel(210, 554, 860, 34, status_text or '', alignment=2)
+                self.addControl(self.status_ctrl)
+            btn = xbmcgui_mod.ControlButton(540, 602, 200, 46, button_label)
             self.addControl(btn)
             self.setFocus(btn)
 
         def onControl(self, control):
+            stop_event.set()
             self.close()
 
         def onAction(self, action):
             # Back / Escape / PreviousMenu
             if action.getId() in (9, 10, 92, 110):
+                stop_event.set()
                 self.close()
 
     try:
         dlg = QRDialog()
-        dlg.doModal()
-        del dlg
     except Exception:
-        lines = [subtitle, url_text]
+        lines = [subtitle, shown_url]
         if code_text:
-            lines.insert(1, 'Code: %s' % code_text)
+            lines.insert(1, code_text)
         xbmcgui_mod.Dialog().ok(title, '\n'.join(lines))
+        return outcome
+
+    worker = None
+    if poll_fn is not None:
+        def _poller():
+            interval = max(0.01, float(poll_interval))
+            step = max(0.005, min(float(poll_step), interval))
+            deadline = time.time() + float(timeout_sec)
+            while not stop_event.is_set() and time.time() < deadline:
+                waited = 0.0
+                while waited < interval and not stop_event.is_set():
+                    chunk = min(step, interval - waited)
+                    stop_event.wait(chunk)
+                    waited += chunk
+                if stop_event.is_set():
+                    break
+                try:
+                    state, detail = poll_fn()
+                except Exception as exc:
+                    outcome['status'] = 'error'
+                    outcome['error'] = str(exc)
+                    stop_event.set()
+                    dlg.close()
+                    return
+                if state == 'done':
+                    outcome['status'] = 'done'
+                    stop_event.set()
+                    dlg.close()
+                    return
+                if state == 'error':
+                    outcome['status'] = 'error'
+                    outcome['error'] = str(detail or '')
+                    stop_event.set()
+                    dlg.close()
+                    return
+                if state == 'slow_down':
+                    interval += float(detail or 5)
+                elif state == 'status' and dlg.status_ctrl is not None and detail:
+                    try:
+                        dlg.status_ctrl.setLabel(str(detail))
+                    except Exception:
+                        pass
+            if not stop_event.is_set():
+                outcome['status'] = 'timeout'
+                stop_event.set()
+                dlg.close()
+
+        worker = threading.Thread(target=_poller, name='ytm4k-auth-poll', daemon=True)
+        worker.start()
+
+    try:
+        dlg.doModal()
+    finally:
+        stop_event.set()
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+        del dlg
+    return outcome
 
 
 class YTMPlugin(object):
@@ -158,6 +264,7 @@ class YTMPlugin(object):
         )
         self.ctrl.migrate_gui_credentials()
         self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
+        self._auth_poll_step = 0.25
 
     def _log(self, msg, level=None):
         lvl = self.xbmc.LOGINFO if level is None else level
@@ -444,19 +551,34 @@ class YTMPlugin(object):
             )
         self.xbmcplugin.setResolvedUrl(handle, True, li)
 
+    def _finish_sign_in(self):
+        self.store.cache_delete('home:')
+        summary = self.ctrl.verify_account()
+        acct = summary.get('account_name') or summary.get('account_handle')
+        self._notify(('Signed in as %s' % acct) if acct else 'Google TV OAuth signed in')
+        self.xbmc.executebuiltin('Container.Refresh')
+
     def _auth_start(self):
         if not self.oauth.is_configured():
             ip = discovery.get_local_ip()
             pin = self.store.get_or_create_setup_pin()
-            setup_url = 'http://%s:%d/setup?pin=%s' % (ip, self._http_port(), pin)
-            _show_qr_dialog(
+            auth_url = 'http://%s:%d/auth?pin=%s' % (ip, self._http_port(), pin)
+            outcome = _show_qr_dialog(
                 self.xbmcgui,
                 self.profile_dir,
-                'YTM4K Setup (Phone Onboarding)',
-                'Scan QR to enter Google Cloud TV OAuth Client ID & Secret and sign in:',
-                setup_url,
+                'Sign in to YouTube Music',
+                'Scan QR on your phone to enter Google OAuth credentials and sign in:',
+                auth_url,
                 code_text='PIN: %s' % pin,
+                status_text='This window closes automatically once sign-in finishes...',
+                button_label='Cancel',
+                poll_fn=lambda: ('done', '') if self.oauth.is_signed_in() else ('pending', ''),
+                poll_interval=min(2.0, self._auth_poll_step * 4) if self._auth_poll_step < 0.1 else 2.0,
+                poll_step=self._auth_poll_step,
+                timeout_sec=600.0,
             )
+            if outcome.get('status') == 'done' or self.oauth.is_signed_in():
+                self._finish_sign_in()
             return
 
         try:
@@ -469,41 +591,41 @@ class YTMPlugin(object):
         user_code = flow.get('user_code') or ''
         device_code = flow.get('device_code') or ''
         interval = max(5, int(flow.get('interval') or 5))
+        if self._auth_poll_step < 0.1:
+            interval = self._auth_poll_step
+        sep = '&' if '?' in verify_url else '?'
+        qr_url = ('%s%suser_code=%s' % (verify_url, sep, quote(user_code))) if user_code else verify_url
 
-        progress = self.xbmcgui.DialogProgress()
-        progress.create(
+        def _poll_google():
+            res = self.oauth.poll_device_token(device_code)
+            status = res.get('status')
+            if status == 'ok':
+                return 'done', ''
+            if status == 'slow_down':
+                return 'slow_down', 5
+            return 'pending', ''
+
+        outcome = _show_qr_dialog(
+            self.xbmcgui,
+            self.profile_dir,
             'Sign in to YouTube Music',
-            '1. Open %s on your phone\n2. Enter code: [B]%s[/B]\nWaiting for Google approval...' % (verify_url, user_code),
+            'Scan QR on your phone and tap Allow (closes automatically):',
+            qr_url,
+            code_text='Code: %s' % user_code,
+            display_url=verify_url,
+            status_text='Waiting for Google approval...',
+            button_label='Cancel',
+            poll_fn=_poll_google,
+            poll_interval=interval,
+            poll_step=self._auth_poll_step,
+            timeout_sec=min(300, int(flow.get('expires_in') or 300)),
         )
-        deadline = time.time() + min(300, int(flow.get('expires_in') or 300))
-        signed_in = False
-        try:
-            while time.time() < deadline and not progress.iscanceled():
-                elapsed = int((deadline - time.time()) / 3)
-                progress.update(max(1, min(99, 100 - elapsed)))
-                for _ in range(interval):
-                    if progress.iscanceled():
-                        break
-                    self.xbmc.sleep(1000)
-                if progress.iscanceled():
-                    break
-                res = self.oauth.poll_device_token(device_code)
-                if res.get('status') == 'ok':
-                    signed_in = True
-                    break
-                if res.get('status') == 'slow_down':
-                    interval += 5
-        except Exception as exc:
-            self._notify('OAuth failed: %s' % exc)
-        finally:
-            progress.close()
-
-        if signed_in:
-            self.store.cache_delete('home:')
-            summary = self.ctrl.verify_account()
-            acct = summary.get('account_name') or summary.get('account_handle')
-            self._notify(('Signed in as %s' % acct) if acct else 'Google TV OAuth signed in')
-            self.xbmc.executebuiltin('Container.Refresh')
+        if outcome.get('status') == 'done':
+            self._finish_sign_in()
+        elif outcome.get('status') == 'error' and outcome.get('error'):
+            self._notify('OAuth failed: %s' % outcome['error'])
+        elif outcome.get('status') == 'timeout':
+            self._notify('Sign-in timed out — try again')
 
     def _cast_menu(self, handle):
         ip = discovery.get_local_ip()
@@ -515,7 +637,7 @@ class YTMPlugin(object):
             icon='DefaultNetwork.png',
         )
         self._add_action(handle, self._loc(32061), 'cast/link', icon='DefaultNetwork.png')
-        self._add_action(handle, 'Open Setup QR (http://%s:%d/setup)' % (ip, port), 'cast/setup_qr', icon='DefaultUser.png')
+        self._add_action(handle, 'Open Sign-In QR (http://%s:%d/auth)' % (ip, port), 'cast/setup_qr', icon='DefaultUser.png')
         self.xbmcplugin.endOfDirectory(handle)
 
     def _cast_link_code(self):
@@ -889,13 +1011,21 @@ class YTMPlugin(object):
                 )
             elif second == 'setup_qr':
                 pin = self.store.get_or_create_setup_pin()
-                _show_qr_dialog(
+                outcome = _show_qr_dialog(
                     self.xbmcgui, self.profile_dir,
-                    'YTM4K Setup Page',
-                    'Scan QR on your phone to configure OAuth and playback settings:',
-                    'http://%s:%d/setup?pin=%s' % (ip, port, pin),
+                    'Sign in to YouTube Music',
+                    'Scan QR on your phone to enter Google OAuth credentials and sign in:',
+                    'http://%s:%d/auth?pin=%s' % (ip, port, pin),
                     code_text='PIN: %s' % pin,
+                    status_text='This window closes automatically once sign-in finishes...',
+                    button_label='Close',
+                    poll_fn=lambda: ('done', '') if self.oauth.is_signed_in() else ('pending', ''),
+                    poll_interval=2.0,
+                    poll_step=self._auth_poll_step,
+                    timeout_sec=600.0,
                 )
+                if outcome.get('status') == 'done':
+                    self._finish_sign_in()
             elif second == 'link':
                 self._cast_link_code()
             return

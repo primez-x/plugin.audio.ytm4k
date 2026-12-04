@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d0e12">
+<title>Sign in to YouTube Music — YTM4K</title>
+<style>
+  :root {
+    --bg: #0d0e12;
+    --panel: #161820;
+    --panel2: #1f222d;
+    --border: #2b2f3d;
+    --text: #f2f4f8;
+    --muted: #98a0b3;
+    --accent: #e61a2a;
+    --accent2: #ff3b4a;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px 16px;
+  }
+  .shell { width: 100%; max-width: 440px; }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    font-weight: 700; font-size: 18px; margin-bottom: 14px;
+  }
+  .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--accent); display: inline-block; }
+  .room {
+    font-size: 12px; font-weight: 500; color: var(--muted);
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 9px; margin-left: auto;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 14px; padding: 20px;
+  }
+  h1 { font-size: 19px; margin: 0 0 8px; }
+  p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 5px; }
+  input {
+    width: 100%; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 9px; padding: 10px 12px; color: var(--text); font: inherit;
+  }
+  button, a.btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 100%; text-decoration: none; cursor: pointer;
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 14px; color: var(--text);
+    font: 600 15px/1.2 inherit; margin-top: 10px;
+  }
+  button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover, a.btn.primary:hover { background: var(--accent2); }
+  button.subtle { background: transparent; color: var(--muted); font-weight: 500; font-size: 13px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .row-btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+  .code-box {
+    text-align: center; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px 12px; margin: 14px 0;
+  }
+  .code {
+    font: 700 28px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: .14em; color: #fff;
+  }
+  .status-line { text-align: center; font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .ok-banner {
+    display: flex; align-items: center; gap: 10px;
+    background: rgba(34,197,94,.12); border: 1px solid rgba(34,197,94,.38);
+    color: var(--ok); border-radius: 10px; padding: 12px 14px; margin-bottom: 14px;
+    font-weight: 600;
+  }
+  .err-banner {
+    background: rgba(245,158,11,.12); border: 1px solid rgba(245,158,11,.4);
+    color: var(--warn); border-radius: 10px; padding: 10px 12px;
+    font-size: 13px; margin-bottom: 12px;
+  }
+  .kv {
+    display: flex; justify-content: space-between; gap: 12px;
+    padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+  }
+  .kv:last-child { border-bottom: 0; }
+  .kv span { color: var(--muted); }
+  .kv strong { text-align: right; font-weight: 600; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="brand">
+    <span class="dot"></span>
+    <span>YTM4K Sign-In</span>
+    <span id="roomBadge" class="room">Kodi</span>
+  </div>
+
+  <div class="card">
+    <div id="errBox" class="err-banner hidden"></div>
+
+    <div id="pinRow" class="hidden" style="margin-bottom:12px">
+      <label for="pinInput">Setup PIN (shown on your TV)</label>
+      <input id="pinInput" type="password" placeholder="Enter TV Setup PIN">
+    </div>
+
+    <div id="viewCreds" class="hidden">
+      <h1>Sign in to YouTube Music</h1>
+      <p>Enter your Google Cloud "TVs and Limited Input devices" OAuth Client ID and Secret once (with YouTube Data API v3 enabled).</p>
+      <label for="clientId">Google Cloud TV OAuth Client ID</label>
+      <input id="clientId" type="text" autocomplete="off" placeholder="xxxxx.apps.googleusercontent.com">
+      <label for="clientSecret">Google Cloud TV OAuth Client Secret</label>
+      <input id="clientSecret" type="password" autocomplete="off" placeholder="Client Secret (stored privately on Kodi)">
+      <button id="saveAndSignInBtn" class="primary">Save &amp; Continue to Google Sign-In</button>
+      <button id="cancelEditBtn" class="subtle hidden">Back</button>
+    </div>
+
+    <div id="viewApprove" class="hidden">
+      <h1>Approve Sign-In on Google</h1>
+      <p>Tap the button below to open Google Sign-In and approve access. Your TV closes automatically once approved.</p>
+      <div class="code-box">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px">PAIRING CODE</div>
+        <div id="userCode" class="code">----</div>
+      </div>
+      <a id="googleBtn" class="btn primary" href="https://www.google.com/device" target="_blank" rel="noopener">Open Google Sign-In</a>
+      <div id="pollStatus" class="status-line">Waiting for Google approval...</div>
+      <button id="restartCodeBtn" class="subtle">Get a new code</button>
+      <button id="changeCredsFromCodeBtn" class="subtle">Change Client ID / Secret</button>
+    </div>
+
+    <div id="viewDone" class="hidden">
+      <div class="ok-banner">Signed in — you can close this tab.</div>
+      <div class="kv"><span>Account</span><strong id="doneAccount">Signed in</strong></div>
+      <div class="kv"><span>Session</span><strong id="doneValidity">Valid</strong></div>
+      <div class="kv"><span>YouTube Premium</span><strong id="donePremium">Checked</strong></div>
+      <div class="kv"><span>Active quality</span><strong id="doneQuality">Opus ~165 kbps</strong></div>
+      <div class="row-btns">
+        <button id="verifyBtn">Verify Now</button>
+        <button id="signOutBtn">Sign Out</button>
+      </div>
+      <button id="changeCredsFromDoneBtn" class="subtle">Change or Clear Credentials</button>
+    </div>
+
+    <div id="viewLoading">
+      <h1>Sign in to YouTube Music</h1>
+      <p>Checking Kodi sign-in state...</p>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  let pollTimer = null;
+  let lastState = {};
+  let currentUserCode = '';
+
+  const urlPin = new URLSearchParams(location.search).get('pin');
+  if (urlPin) {
+    sessionStorage.setItem('ytm4k_pin', urlPin);
+    try { history.replaceState(null, '', location.pathname); } catch (_) {}
+  }
+
+  function getPin() {
+    const inp = $('pinInput');
+    return (inp && inp.value.trim()) || sessionStorage.getItem('ytm4k_pin') || '';
+  }
+
+  function showError(msg) {
+    const box = $('errBox');
+    if (msg) {
+      box.textContent = msg;
+      box.classList.remove('hidden');
+    } else {
+      box.textContent = '';
+      box.classList.add('hidden');
+    }
+  }
+
+  function showView(id) {
+    ['viewLoading', 'viewCreds', 'viewApprove', 'viewDone'].forEach((name) => {
+      $(name).classList.toggle('hidden', name !== id);
+    });
+    const hasPin = Boolean(getPin());
+    $('pinRow').classList.toggle('hidden', hasPin || id === 'viewLoading');
+  }
+
+  async function api(path, opts) {
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function postSetup(path, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    const pin = getPin();
+    if (pin) headers['X-YTM4K-Pin'] = pin;
+    return api(path, { method: 'POST', headers, body: JSON.stringify(body || {}) });
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function renderDone(st) {
+    stopPolling();
+    $('doneAccount').textContent = st.status_label || 'Signed in';
+    $('doneValidity').textContent = st.validity_label || 'Valid';
+    $('donePremium').textContent = st.premium_label || 'Unknown';
+    $('doneQuality').textContent = st.quality_label || 'Opus ~165 kbps';
+    showView('viewDone');
+  }
+
+  async function startDeviceFlow() {
+    stopPolling();
+    showError('');
+    try {
+      const flow = await postSetup('/api/setup/oauth/start', {});
+      currentUserCode = flow.user_code || '';
+      const base = flow.verification_url || 'https://www.google.com/device';
+      const sep = base.indexOf('?') >= 0 ? '&' : '?';
+      const target = currentUserCode ? (base + sep + 'user_code=' + encodeURIComponent(currentUserCode)) : base;
+      $('userCode').textContent = currentUserCode || '----';
+      $('googleBtn').href = target;
+      $('pollStatus').textContent = 'Waiting for Google approval...';
+      showView('viewApprove');
+
+      const intervalMs = Math.max(5000, (flow.interval || 5) * 1000);
+      pollTimer = setInterval(async () => {
+        try {
+          const r = await postSetup('/api/setup/oauth/poll', { device_code: flow.device_code });
+          if (r.status === 'ok') {
+            stopPolling();
+            const st = await api('/api/setup/status');
+            lastState = st;
+            renderDone(st);
+          }
+        } catch (err) {
+          stopPolling();
+          showError(err.message);
+          $('pollStatus').textContent = 'Sign-in stopped. Tap "Get a new code" to retry.';
+        }
+      }, intervalMs);
+    } catch (err) {
+      showError(err.message);
+      showView('viewCreds');
+    }
+  }
+
+  async function init() {
+    showError('');
+    try {
+      const st = await api('/api/setup/status');
+      lastState = st;
+      $('roomBadge').textContent = st.room_name || 'Kodi';
+      if (st.signed_in) {
+        renderDone(st);
+        return;
+      }
+      if (st.oauth_configured) {
+        await startDeviceFlow();
+        return;
+      }
+      showView('viewCreds');
+    } catch (err) {
+      showError(err.message);
+      showView('viewCreds');
+    }
+  }
+
+  $('saveAndSignInBtn').onclick = async () => {
+    showError('');
+    const cid = $('clientId').value.trim();
+    const sec = $('clientSecret').value.trim();
+    if (!cid || !sec) {
+      showError('Enter both Client ID and Client Secret.');
+      return;
+    }
+    const btn = $('saveAndSignInBtn');
+    btn.disabled = true;
+    try {
+      await postSetup('/api/setup/oauth/save', { client_id: cid, client_secret: sec });
+      $('clientSecret').value = '';
+      await startDeviceFlow();
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('googleBtn').onclick = () => {
+    if (currentUserCode && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(currentUserCode).catch(() => {});
+    }
+  };
+
+  $('restartCodeBtn').onclick = startDeviceFlow;
+  $('changeCredsFromCodeBtn').onclick = () => {
+    stopPolling();
+    $('cancelEditBtn').classList.remove('hidden');
+    showView('viewCreds');
+  };
+  $('changeCredsFromDoneBtn').onclick = () => {
+    stopPolling();
+    $('cancelEditBtn').classList.remove('hidden');
+    showView('viewCreds');
+  };
+  $('cancelEditBtn').onclick = () => init();
+
+  $('verifyBtn').onclick = async () => {
+    showError('');
+    const btn = $('verifyBtn');
+    btn.disabled = true;
+    try {
+      await postSetup('/api/setup/oauth/verify', {});
+      const st = await api('/api/setup/status');
+      lastState = st;
+      if (st.signed_in) {
+        renderDone(st);
+      } else {
+        showError('Session expired or revoked. Sign in again.');
+        await startDeviceFlow();
+      }
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('signOutBtn').onclick = async () => {
+    showError('');
+    try {
+      await postSetup('/api/setup/oauth/logout', {});
+      await init();
+    } catch (err) {
+      showError(err.message);
+    }
+  };
+
+  init();
+})();
+</script>
+</body>
+</html>
