@@ -56,7 +56,7 @@ msgid "Sign in with Google TV OAuth"
 msgstr ""
 
 msgctxt "#32021"
-msgid "Optional. Connects Liked Songs, Cloud Playlists, Library Albums & Artists, and Like sync. Opens a QR code and pairing code on your TV."
+msgid "Scan one TV QR code on your phone and tap Allow — no Google Cloud setup required. Unlocks 256 kbps Premium audio (SABR), Liked Songs, Cloud Playlists, Library Albums & Artists, and Like sync."
 msgstr ""
 
 msgctxt "#32022"
@@ -68,7 +68,7 @@ msgid "Google Cloud TV OAuth Client ID"
 msgstr ""
 
 msgctxt "#32024"
-msgid "Create a 'TVs and Limited Input devices' OAuth client in Google Cloud Console with YouTube Data API v3 enabled, or enter both credentials on the phone /auth page."
+msgid "Optional. Leave blank to use built-in YouTube TV sign-in. If you create a custom Google Cloud TV OAuth client, publish the consent screen to 'In production' so refresh tokens do not expire after 7 days."
 msgstr ""
 
 msgctxt "#32025"
@@ -384,7 +384,7 @@ msgid "Actions & Trade-Offs"
 msgstr ""
 
 msgctxt "#32202"
-msgid "Google Cloud TV OAuth Credentials"
+msgid "Optional Custom Google Cloud OAuth"
 msgstr ""
 
 msgctxt "#32203"
@@ -424,7 +424,7 @@ msgid "Signed-out vs Signed-in trade-offs"
 msgstr ""
 
 msgctxt "#32212"
-msgid "Opens a side-by-side comparison. Signed-out mode plays the same ad-free audio (~165 kbps Opus / ~131 kbps AAC) and 4K60 video; signing in adds Liked Songs, Cloud Playlists, and Library sync."
+msgid "Opens a side-by-side comparison of Signed-Out (~165 kbps Opus) vs Signed-In (one-scan TV QR, 256 kbps Premium SABR audio, cloud library, and Like sync)."
 msgstr ""
 
 msgctxt "#32213"

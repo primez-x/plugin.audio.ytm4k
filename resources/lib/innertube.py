@@ -129,9 +129,8 @@ CLIENTS = {
     },
 }
 
-# First playable answer wins; order mirrors plugin.video.youtube defaults
-# for signed-out playback (testsuite clients, then VR).
-PLAYER_CLIENT_ORDER = ('android_testsuite', 'ios_testsuite', 'android_vr')
+# First playable answer wins; android_vr 1.65.10 is 403-blocked by YouTube since 2026-08.
+PLAYER_CLIENT_ORDER = ('android_testsuite', 'ios_testsuite')
 
 # WEB_REMIX search filter params (same values as ytmusicapi).
 SEARCH_PARAMS = {
@@ -145,7 +144,8 @@ _SEARCH_KEYS = {'songs': 'tracks', 'videos': 'videos', 'albums': 'albums',
                 'artists': 'artists', 'playlists': 'playlists'}
 
 RATING_ENDPOINTS = {'LIKE': 'like/like', 'INDIFFERENT': 'like/removelike', 'DISLIKE': 'like/dislike'}
-PREFERRED_AUDIO_ITAGS = {'opus': 251, 'aac': 140}
+PREFERRED_AUDIO_ITAGS = {'opus': (774, 251), 'aac': (141, 140)}
+PREMIUM_AUDIO_ITAGS = frozenset((774, 141))
 
 _VIDEO_TYPES = ('MUSIC_VIDEO_TYPE_OMV', 'MUSIC_VIDEO_TYPE_UGC', 'MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC')
 _PAGE_KINDS = {
@@ -1091,11 +1091,21 @@ class YTMClient(object):
             error = exc
         if not tracks and self._signed_in():
             # Private playlists and Liked Music are empty for the signed-out client.
-            try:
-                tracks = self.oauth.get_playlist_items_data_api(playlist_id, limit=limit)
-                error = None
-            except OAuthError:
-                pass
+            mode_fn = getattr(self.oauth, 'client_mode', None)
+            use_data_api = (mode_fn() == 'custom_gcp') if callable(mode_fn) else True
+            if use_data_api:
+                try:
+                    tracks = self.oauth.get_playlist_items_data_api(playlist_id, limit=limit)
+                    error = None
+                except OAuthError:
+                    pass
+            if not tracks:
+                try:
+                    tracks = self._tv_collect('VL' + playlist_id, 'track', limit)
+                    if tracks:
+                        error = None
+                except InnertubeError:
+                    pass
         if error is not None and not tracks:
             raise error
         playlist = models.normalize_collection({
@@ -1209,12 +1219,15 @@ class YTMClient(object):
     def get_liked_songs(self, limit=100):
         if not self._signed_in():
             return []
-        try:
-            tracks = self.oauth.get_liked_songs(limit=limit)
-            if tracks:
-                return tracks
-        except OAuthError:
-            pass
+        mode_fn = getattr(self.oauth, 'client_mode', None)
+        use_data_api = (mode_fn() == 'custom_gcp') if callable(mode_fn) else True
+        if use_data_api:
+            try:
+                tracks = self.oauth.get_liked_songs(limit=limit)
+                if tracks:
+                    return tracks
+            except OAuthError:
+                pass
         return self._tv_collect('FEmusic_liked_videos', 'track', limit)
 
     def get_library_playlists(self, limit=50):
@@ -1267,17 +1280,185 @@ class YTMClient(object):
             if _get(data, 'playabilityStatus', 'status') == 'OK':
                 yield client_name, data
 
-    def resolve_audio_stream(self, video_id, preferred_codec='opus'):
-        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+    def _audio_rank_key(self, preferred):
+        pref_itags = PREFERRED_AUDIO_ITAGS[preferred]
 
         def rank(fmt):
             mime = _str(fmt.get('mimeType'))
             family = 'opus' if 'opus' in mime else 'aac' if 'mp4a' in mime else ''
-            return (0 if family == preferred else 1 if family else 2,
-                    1 if _get(fmt, 'audioTrack', 'audioIsDefault') is False else 0,
-                    1 if fmt.get('isDrc') else 0,
-                    0 if fmt.get('itag') == PREFERRED_AUDIO_ITAGS[preferred] else 1,
-                    -_int(fmt.get('bitrate')))
+            itag = fmt.get('itag')
+            try:
+                itag_order = pref_itags.index(itag)
+            except ValueError:
+                itag_order = len(pref_itags)
+            return (
+                0 if family == preferred else 1 if family else 2,
+                1 if _get(fmt, 'audioTrack', 'audioIsDefault') is False else 0,
+                1 if fmt.get('isDrc') else 0,
+                -_int(fmt.get('bitrate')),
+                itag_order,
+            )
+
+        return rank
+
+    def resolve_tv_premium_audio(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=True):
+        """Try authenticated TVHTML5 player for 256 kbps Premium audio (itag 774 / 141)."""
+        token = self._tv_token()
+        if not token:
+            return None
+        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+        sts = 20788
+        if js_solver is not None:
+            try:
+                sts = int(js_solver.get_sts() or 20788)
+            except Exception:
+                sts = 20788
+
+        tv_cfg = CLIENTS['tvhtml5']
+        client_obj = dict(
+            tv_cfg['client'],
+            hl=self.language,
+            gl=self.region,
+            userAgent=TV_USER_AGENT,
+            deviceCategory='TV',
+            clientFormFactor='LARGE_FORM_FACTOR',
+        )
+        payload = {
+            'context': {
+                'client': client_obj,
+                'user': {'lockedSafetyMode': False, 'audioQuality': 'AUDIO_QUALITY_HIGH'},
+                'request': {
+                    'useSsl': True,
+                    'internalExperimentFlags': [
+                        {'key': 'tv_high_quality_audio', 'value': 'true'},
+                        {'key': 'html5_audio_quality', 'value': 'high'},
+                    ],
+                },
+            },
+            'videoId': video_id,
+            'contentCheckOk': True,
+            'racyCheckOk': True,
+            'playbackContext': {
+                'contentPlaybackContext': {
+                    'signatureTimestamp': sts,
+                    'audioQualityPreference': 'AUDIO_QUALITY_HIGH',
+                    'html5Preference': 'HTML5_PREF_WANTS',
+                },
+            },
+        }
+        headers = {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + token,
+            'X-Goog-Request-Time': str(int(time.time())),
+            'Origin': 'https://www.youtube.com',
+        }
+        headers.update(tv_cfg['headers'])
+        url = tv_cfg['url'].format(endpoint='player', key='')
+        try:
+            raw = self._opener(url, json.dumps(payload).encode('utf-8'), headers, TIMEOUT)
+            data = json.loads(raw.decode('utf-8'))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or _get(data, 'playabilityStatus', 'status') != 'OK':
+            return None
+
+        streaming = _dict(data.get('streamingData'))
+        audio_formats = [
+            fmt for fmt in _list(streaming.get('adaptiveFormats'))
+            if isinstance(fmt, dict) and _str(fmt.get('mimeType')).startswith('audio/')
+        ]
+        if not audio_formats:
+            return None
+
+        rank = self._audio_rank_key(preferred)
+        premium_formats = [
+            fmt for fmt in audio_formats
+            if fmt.get('itag') in PREMIUM_AUDIO_ITAGS or _int(fmt.get('bitrate')) >= 220000
+        ]
+        if not premium_formats:
+            return None
+
+        best = min(premium_formats, key=rank)
+        itag = best.get('itag')
+        mime = _str(best.get('mimeType')).split(';')[0].strip() or ('audio/mp4' if itag == 141 else 'audio/webm')
+        duration = (_seconds(_str(best.get('approxDurationMs'))) // 1000
+                    or _seconds(_get(data, 'videoDetails', 'lengthSeconds')))
+        bitrate = _int(best.get('bitrate'))
+
+        # 1. Direct URL or signatureCipher when present.
+        direct_url = _str(best.get('url'))
+        if direct_url:
+            if js_solver is not None:
+                try:
+                    direct_url = js_solver.decipher_url(direct_url)
+                except Exception:
+                    pass
+            return {
+                'url': direct_url,
+                'mime': mime,
+                'itag': itag,
+                'bitrate': bitrate,
+                'duration': duration,
+                'headers': {'User-Agent': TV_USER_AGENT},
+                'client': 'tvhtml5',
+                'transport': 'direct',
+                'tier': 'premium_256k',
+            }
+
+        cipher = _str(best.get('signatureCipher') or best.get('cipher'))
+        if cipher and js_solver is not None:
+            try:
+                solved_url = js_solver.decipher_signature_cipher(cipher)
+                return {
+                    'url': solved_url,
+                    'mime': mime,
+                    'itag': itag,
+                    'bitrate': bitrate,
+                    'duration': duration,
+                    'headers': {'User-Agent': TV_USER_AGENT},
+                    'client': 'tvhtml5',
+                    'transport': 'direct',
+                    'tier': 'premium_256k',
+                }
+            except Exception:
+                pass
+
+        # 2. SABR / UMP transport (serverAbrStreamingUrl + ustreamerConfig).
+        sabr_url = _str(streaming.get('serverAbrStreamingUrl'))
+        ustreamer = (
+            _str(streaming.get('ustreamerConfig'))
+            or _str(_get(data, 'playerConfig', 'mediaCommonConfig',
+                         'mediaUstreamerRequestConfig', 'videoPlaybackUstreamerConfig'))
+        )
+        if allow_sabr and sabr_url and ustreamer:
+            if js_solver is not None:
+                try:
+                    sabr_url = js_solver.decipher_url(sabr_url)
+                except Exception:
+                    return None
+            return {
+                'transport': 'sabr',
+                'sabr_url': sabr_url,
+                'ustreamer_config': ustreamer,
+                'mime': mime,
+                'itag': itag,
+                'last_modified': _str(best.get('lastModified')) or '0',
+                'xtags': _str(best.get('xtags')),
+                'bitrate': bitrate,
+                'duration': duration,
+                'client_version': tv_cfg['client']['clientVersion'],
+                'hl': self.language,
+                'gl': self.region,
+                'headers': {'User-Agent': TV_USER_AGENT},
+                'client': 'tvhtml5',
+                'tier': 'premium_256k',
+            }
+        return None
+
+    def resolve_standard_audio_stream(self, video_id, preferred_codec='opus'):
+        """Resolve signed-out direct audio stream (Opus ~165 kbps / AAC ~131 kbps)."""
+        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+        rank = self._audio_rank_key(preferred)
 
         for client_name, data in self.player_responses(video_id):
             # Ciphered formats carry signatureCipher instead of url.
@@ -1289,16 +1470,32 @@ class YTMClient(object):
             best = min(formats, key=rank)
             duration = (_seconds(_str(best.get('approxDurationMs'))) // 1000
                         or _seconds(_get(data, 'videoDetails', 'lengthSeconds')))
+            itag = best.get('itag')
+            tier = 'premium_256k' if (itag in PREMIUM_AUDIO_ITAGS or _int(best.get('bitrate')) >= 220000) else 'standard'
             return {
                 'url': best['url'],
                 'mime': best['mimeType'].split(';')[0].strip(),
-                'itag': best.get('itag'),
+                'itag': itag,
                 'bitrate': _int(best.get('bitrate')),
                 'duration': duration,
                 'headers': {'User-Agent': CLIENTS[client_name]['headers']['User-Agent']},
                 'client': client_name,
+                'transport': 'direct',
+                'tier': tier,
             }
         raise InnertubeError('No playable audio stream for %s' % video_id)
+
+    def resolve_audio_stream(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=False):
+        if allow_sabr and self._signed_in():
+            premium = self.resolve_tv_premium_audio(
+                video_id,
+                preferred_codec=preferred_codec,
+                js_solver=js_solver,
+                allow_sabr=True,
+            )
+            if premium is not None:
+                return premium
+        return self.resolve_standard_audio_stream(video_id, preferred_codec=preferred_codec)
 
     def resolve_video_playback(self, video_id):
         for client_name, data in self.player_responses(video_id):

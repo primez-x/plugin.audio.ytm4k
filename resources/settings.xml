@@ -53,7 +53,7 @@
                 </setting>
                 <setting id="auth_method" type="string" label="32204" help="">
                     <level>0</level>
-                    <default>Signed-out mode (no OAuth client)</default>
+                    <default>Google TV OAuth (built-in TV client)</default>
                     <constraints><allowempty>true</allowempty></constraints>
                     <dependencies>
                         <dependency type="enable">
@@ -79,7 +79,7 @@
                 </setting>
                 <setting id="auth_premium" type="string" label="32206" help="">
                     <level>0</level>
-                    <default>Not signed in (does not affect streams)</default>
+                    <default>Not signed in (standard streams active)</default>
                     <constraints><allowempty>true</allowempty></constraints>
                     <dependencies>
                         <dependency type="enable">

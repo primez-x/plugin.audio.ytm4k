@@ -36,6 +36,7 @@ import dash  # noqa: E402
 import dial  # noqa: E402
 import discovery  # noqa: E402
 import innertube  # noqa: E402
+import js_solver  # noqa: E402
 import kodi_bridge  # noqa: E402
 import lounge  # noqa: E402
 from models import valid_video_id  # noqa: E402
@@ -84,11 +85,18 @@ class YTMService(object):
             self.store,
             client_id=self._setting('oauth_client_id', ''),
             client_secret='',
+            allow_builtin=True,
         )
         self.client = client or innertube.YTMClient(
             language=self._setting('language', 'en'),
             region=self._setting('region', 'US'),
             oauth=self.oauth,
+        )
+        self.js_solver = js_solver.YouTubeJsSolver(
+            addon_path=self.addon_path,
+            profile_dir=self.profile_dir,
+            store=self.store,
+            log=self._log,
         )
         self.ctrl = ctrl_mod.YTMController(
             store=self.store,
@@ -160,6 +168,22 @@ class YTMService(object):
 
     def _resolve_audio(self, video_id):
         codec = self._setting('audio_codec', 'opus')
+        allow_sabr = bool(self.oauth.is_signed_in() and self.js_solver.has_qjs_binary())
+        try:
+            return self.client.resolve_audio_stream(
+                video_id,
+                preferred_codec=codec,
+                js_solver=self.js_solver if allow_sabr else None,
+                allow_sabr=allow_sabr,
+            )
+        except TypeError:
+            return self.client.resolve_audio_stream(video_id, preferred_codec=codec)
+
+    def _resolve_standard_audio(self, video_id):
+        codec = self._setting('audio_codec', 'opus')
+        fn = getattr(self.client, 'resolve_standard_audio_stream', None)
+        if callable(fn):
+            return fn(video_id, preferred_codec=codec)
         return self.client.resolve_audio_stream(video_id, preferred_codec=codec)
 
     def _sb_settings(self):
@@ -236,9 +260,14 @@ class YTMService(object):
             self._spawn(_verify_worker, 'ytm4k-auth-verify')
         self._net_snapshot = self._network_snapshot()
 
+        if self.oauth.is_signed_in():
+            self.js_solver.warm_async()
+
         if self.proxy is None:
             self.proxy = audio_proxy.AudioProxyManager(
                 resolver=self._resolve_audio,
+                fallback_resolver=self._resolve_standard_audio,
+                on_stream_resolved=self.ctrl.record_resolved_stream,
                 prebuffer_bytes=512 * 1024,
                 max_cache_tracks=3,
                 url_ttl=1800,
@@ -608,6 +637,8 @@ class YTMService(object):
         if self.proxy is not None:
             self.proxy.close()
             self.proxy = None
+        if self.js_solver is not None:
+            self.js_solver.close()
 
     def run(self):
         service_self = self
@@ -618,6 +649,10 @@ class YTMService(object):
 
             def onSettingsChanged(self):
                 service_self._migrate_gui_secret()
+                if service_self.proxy is not None:
+                    service_self.proxy.invalidate()
+                if service_self.oauth.is_signed_in() and service_self.js_solver is not None:
+                    service_self.js_solver.warm_async()
                 room = service_self.ctrl.room_name()
                 if service_self.http_server is not None:
                     service_self.http_server.room_name = room

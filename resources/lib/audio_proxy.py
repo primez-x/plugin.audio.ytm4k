@@ -29,6 +29,8 @@ import time
 import urllib.error
 import urllib.request
 
+import sabr
+
 UPSTREAM_TIMEOUT = 15
 CHUNK_BYTES = 64 * 1024
 # googlevideo answers 403 (or 410) when the signed URL expired.
@@ -95,13 +97,10 @@ def satisfy(spec, size):
 
 
 def _validated(info):
-    """Check the resolver answer: the URL and headers reach the network and the client."""
+    """Check the resolver answer: direct URL or SABR stream descriptor."""
     if not isinstance(info, dict):
         raise ProxyError('resolver gave no stream')
-    url, mime = info.get('url'), info.get('mime')
-    if not (isinstance(url, str) and url.startswith(('https://', 'http://'))
-            and _HEADER_VALUE.fullmatch(url) and ' ' not in url and '\t' not in url):
-        raise ProxyError('resolver gave no usable URL')
+    mime = info.get('mime')
     if not (isinstance(mime, str) and _MIME.fullmatch(mime)):
         raise ProxyError('resolver gave no usable MIME type')
     headers = info.get('headers') or {}
@@ -113,7 +112,43 @@ def _validated(info):
     duration = info.get('duration') or 0
     if isinstance(duration, bool) or not isinstance(duration, int) or duration < 0:
         raise ProxyError('resolver gave an unusable duration')
-    return {'url': url, 'mime': mime, 'headers': dict(headers), 'duration': duration}
+
+    transport = str(info.get('transport') or 'direct')
+    out = {
+        'mime': mime,
+        'headers': dict(headers),
+        'duration': duration,
+        'transport': transport,
+        'itag': info.get('itag') or 0,
+        'bitrate': info.get('bitrate') or 0,
+        'tier': str(info.get('tier') or 'standard'),
+        'client': str(info.get('client') or ''),
+    }
+    if transport == 'sabr':
+        sabr_url = info.get('sabr_url')
+        if not (isinstance(sabr_url, str) and sabr_url.startswith(('https://', 'http://'))
+                and _HEADER_VALUE.fullmatch(sabr_url) and ' ' not in sabr_url and '\t' not in sabr_url):
+            raise ProxyError('resolver gave no usable SABR URL')
+        if not info.get('ustreamer_config'):
+            raise ProxyError('resolver gave no SABR ustreamer config')
+        out.update({
+            'url': sabr_url,
+            'sabr_url': sabr_url,
+            'ustreamer_config': info.get('ustreamer_config'),
+            'last_modified': info.get('last_modified') or 0,
+            'xtags': info.get('xtags') or '',
+            'client_version': info.get('client_version') or '',
+            'hl': info.get('hl') or 'en',
+            'gl': info.get('gl') or 'US',
+        })
+        return out
+
+    url = info.get('url')
+    if not (isinstance(url, str) and url.startswith(('https://', 'http://'))
+            and _HEADER_VALUE.fullmatch(url) and ' ' not in url and '\t' not in url):
+        raise ProxyError('resolver gave no usable URL')
+    out['url'] = url
+    return out
 
 
 def _status(response):
@@ -141,8 +176,12 @@ class AudioProxyManager(object):
     """Serve audio streams to Kodi from resolved, prebuffered upstream URLs."""
 
     def __init__(self, resolver, prebuffer_bytes=512 * 1024, max_cache_tracks=3, url_ttl=1800,
-                 upstream_opener=None, clock=time.monotonic):
+                 upstream_opener=None, clock=time.monotonic, fallback_resolver=None,
+                 sabr_fetcher=None, on_stream_resolved=None):
         self._resolver = resolver
+        self._fallback_resolver = fallback_resolver
+        self._sabr_fetcher = sabr_fetcher or sabr.fetch_sabr_audio
+        self._on_stream_resolved = on_stream_resolved
         self.prebuffer_bytes = max(0, int(prebuffer_bytes))
         self.max_cache_tracks = max(1, int(max_cache_tracks))
         self.url_ttl = url_ttl
@@ -217,23 +256,66 @@ class AudioProxyManager(object):
 
     # Upstream
 
-    def _resolve(self, track, stale_url=None):
+    def _notify_resolved(self, video_id, info):
+        if self._on_stream_resolved is not None:
+            try:
+                self._on_stream_resolved(video_id, info)
+            except Exception:
+                pass
+
+    def _resolve(self, track, stale_url=None, use_fallback=False):
         """The stream of track; resolve again when the URL is old or stale_url failed."""
         with track.lock:
             info = track.info
-            if (info is not None and self._clock() - track.resolved_at < self.url_ttl
+            if (not use_fallback and info is not None
+                    and self._clock() - track.resolved_at < self.url_ttl
                     and info['url'] != stale_url):
                 return info
+            fn = self._fallback_resolver if (use_fallback and self._fallback_resolver is not None) else self._resolver
             try:
-                answer = self._resolver(track.video_id)
+                answer = fn(track.video_id)
             except Exception as exc:  # The resolver is a plug-in boundary.
                 raise ProxyError('resolver failed: %s' % exc) from exc
             fresh = _validated(answer)
             with self._lock:
-                if info is not None and fresh['mime'] != info['mime']:
+                if info is not None and (fresh['mime'] != info['mime'] or fresh['transport'] != info['transport']):
                     track.size, track.head = None, None
                 track.info, track.resolved_at = fresh, self._clock()
+            if fresh['transport'] != 'sabr':
+                self._notify_resolved(track.video_id, fresh)
             return fresh
+
+    def _ensure_sabr_loaded(self, track):
+        """Fetch complete SABR audio bytes into track.head/track.size; fall back on error."""
+        with self._lock:
+            if track.head is not None and track.size is not None and len(track.head) == track.size:
+                return True
+        info = self._resolve(track)
+        if info['transport'] != 'sabr':
+            return False
+        with track.lock:
+            with self._lock:
+                if track.head is not None and track.size is not None and len(track.head) == track.size:
+                    return True
+            try:
+                audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel)
+            except Exception as exc:
+                if self._fallback_resolver is None:
+                    raise ProxyError('SABR failed: %s' % exc) from exc
+                fallback_raw = self._fallback_resolver(track.video_id)
+                fallback = _validated(fallback_raw)
+                with self._lock:
+                    track.info, track.resolved_at = fallback, self._clock()
+                    track.size, track.head = None, None
+                self._notify_resolved(track.video_id, fallback)
+                return False
+            with self._lock:
+                if track.cancel.is_set() or self._closed.is_set():
+                    raise ProxyError('download stopped')
+                track.head = audio_bytes
+                track.size = len(audio_bytes)
+            self._notify_resolved(track.video_id, info)
+            return True
 
     def _register(self, response, owner):
         """Track an open response so close() and invalidate() can stop the download."""
@@ -347,6 +429,10 @@ class AudioProxyManager(object):
     def _prebuffer(self, track):
         response = None
         try:
+            info = self._resolve(track)
+            if info['transport'] == 'sabr':
+                if self._ensure_sabr_loaded(track):
+                    return
             response, total = self._open(track, 0, self.prebuffer_bytes - 1, owner=track)
             wanted = min(total, self.prebuffer_bytes)
             chunks, received = [], 0
@@ -429,7 +515,13 @@ class AudioProxyManager(object):
         head bytes cover start (or for HEAD).
         """
         with self._lock:
-            size, head = track.size, track.head
+            size, head, info = track.size, track.head, track.info
+        if info is None or info.get('transport') == 'sabr':
+            resolved = self._resolve(track)
+            if resolved.get('transport') == 'sabr':
+                self._ensure_sabr_loaded(track)
+                with self._lock:
+                    size, head = track.size, track.head
         if size is None and (method == 'HEAD' or (spec and spec[0] is None)):
             size = self._size(track)
         if size is not None:

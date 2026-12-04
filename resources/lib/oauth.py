@@ -31,6 +31,10 @@ DEVICE_CODE_URL = 'https://oauth2.googleapis.com/device/code'
 TOKEN_URL = 'https://oauth2.googleapis.com/token'
 DATA_API_BASE = 'https://www.googleapis.com/youtube/v3/'
 
+# Public YouTube TV client used by official Living Room / TVHTML5 device sign-in.
+BUILTIN_TV_CLIENT_ID = '861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com'
+BUILTIN_TV_CLIENT_SECRET = 'SboVhoG9s0rNafixCSGGKXAT'
+
 DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 DEFAULT_VERIFICATION_URL = 'https://www.google.com/device'
 REFRESH_MARGIN = 60
@@ -138,16 +142,18 @@ def _playlist_entry(entry):
 class OAuthManager(object):
     """Google TV device-code sign-in, token refresh, and Data API v3 calls."""
 
-    def __init__(self, store, client_id='', client_secret='', post_form=None, get_json=None):
+    def __init__(self, store, client_id='', client_secret='', post_form=None, get_json=None,
+                 allow_builtin=False):
         self.store = store
         self._client_id = str(client_id or '').strip()
         self._client_secret = str(client_secret or '').strip()
         self._post_form = post_form or _default_post_form
         self._get_json = get_json or _default_get_json
+        self._allow_builtin = bool(allow_builtin)
 
     # --- Credentials ---
 
-    def _credentials(self):
+    def _custom_credentials(self):
         data = dict(self.store.load_oauth())
         if self._client_id:
             data['client_id'] = self._client_id
@@ -155,24 +161,48 @@ class OAuthManager(object):
             data['client_secret'] = self._client_secret
         return data
 
+    def _credentials(self):
+        data = self._custom_credentials()
+        if not (data.get('client_id') and data.get('client_secret')) and self._allow_builtin:
+            data['client_id'] = BUILTIN_TV_CLIENT_ID
+            data['client_secret'] = BUILTIN_TV_CLIENT_SECRET
+        return data
+
+    def client_mode(self):
+        """Return 'custom_gcp', 'builtin_tv', 'partial', or 'none'."""
+        custom = self._custom_credentials()
+        has_id = bool(custom.get('client_id'))
+        has_secret = bool(custom.get('client_secret'))
+        if has_id and has_secret:
+            return 'custom_gcp'
+        if self._allow_builtin:
+            return 'builtin_tv'
+        if has_id or has_secret:
+            return 'partial'
+        return 'none'
+
     def _client_fields(self, data):
         if not (data.get('client_id') and data.get('client_secret')):
             raise OAuthError('OAuth client ID and client secret are not configured')
         return {'client_id': data['client_id'], 'client_secret': data['client_secret']}
 
     def _save_token(self, data, reply, now):
-        data = dict(data)
-        data['access_token'] = reply['access_token']
-        data['expires_at'] = now + int(reply.get('expires_in') or 3600)
-        data['token_type'] = reply.get('token_type') or 'Bearer'
+        stored = dict(self.store.load_oauth())
+        if self._client_id:
+            stored['client_id'] = self._client_id
+        if self._client_secret:
+            stored['client_secret'] = self._client_secret
+        stored['access_token'] = reply['access_token']
+        stored['expires_at'] = now + int(reply.get('expires_in') or 3600)
+        stored['token_type'] = reply.get('token_type') or 'Bearer'
         # Refresh replies omit refresh_token; keep the stored one.
         if reply.get('refresh_token'):
-            data['refresh_token'] = reply['refresh_token']
-        self.store.save_oauth(data)
+            stored['refresh_token'] = reply['refresh_token']
+        self.store.save_oauth(stored)
         return {
-            'access_token': data['access_token'],
-            'refresh_token': data.get('refresh_token', ''),
-            'expires_at': data['expires_at'],
+            'access_token': stored['access_token'],
+            'refresh_token': stored.get('refresh_token', ''),
+            'expires_at': stored['expires_at'],
         }
 
     def is_configured(self):
@@ -180,20 +210,22 @@ class OAuthManager(object):
         return bool(data.get('client_id') and data.get('client_secret'))
 
     def credential_state(self):
-        """Return 'configured', 'missing_secret', 'missing_client_id', or 'none'."""
-        data = self._credentials()
-        has_id = bool(data.get('client_id'))
-        has_secret = bool(data.get('client_secret'))
+        """Return 'custom_gcp', 'builtin_tv', 'missing_secret', 'missing_client_id', or 'none'."""
+        custom = self._custom_credentials()
+        has_id = bool(custom.get('client_id'))
+        has_secret = bool(custom.get('client_secret'))
         if has_id and has_secret:
             return 'configured'
         if has_id:
             return 'missing_secret'
         if has_secret:
             return 'missing_client_id'
+        if self._allow_builtin:
+            return 'builtin_tv'
         return 'none'
 
     def client_id_hint(self):
-        cid = str(self._credentials().get('client_id') or '').strip()
+        cid = str(self._custom_credentials().get('client_id') or '').strip()
         if not cid:
             return ''
         if len(cid) <= 18:

@@ -213,22 +213,64 @@ class YTMController(object):
             self.store.delete_kv(AUTH_PROFILE_KV_KEY)
         return creds_changed
 
-    def _quality_label(self):
+    def _oauth_client_mode(self):
+        fn = getattr(self.oauth, 'client_mode', None)
+        if callable(fn):
+            return fn()
+        state = self._oauth_credential_state()
+        if state == 'configured':
+            return 'custom_gcp'
+        if state == 'builtin_tv':
+            return 'builtin_tv'
+        return 'none'
+
+    def _quality_label(self, signed_in=False, premium='none'):
         codec = str(self.get_setting('audio_codec', 'opus') or 'opus').lower()
         mode = self.playback_mode()
         hdr = str(self.get_setting('hdr', 'auto') or 'auto').lower()
+        last_stream = self.store.get_kv('last_audio_stream')
+        if not isinstance(last_stream, dict):
+            last_stream = {}
+        is_premium = signed_in and (premium == 'yes' or last_stream.get('tier') == 'premium_256k')
+        if is_premium:
+            audio_part = 'AAC 256 kbps (itag 141)' if codec == 'aac' else 'Opus 256 kbps (itag 774)'
+            if mode == 'audio_only':
+                return 'Premium: %s · Ad-free (SABR)' % audio_part
+            hdr_label = {'auto': 'HDR Auto', 'on': 'HDR On', 'off': 'HDR Off'}.get(hdr, 'HDR Auto')
+            return 'Premium %s · Video 4K60 (%s)' % (audio_part, hdr_label)
         audio_part = 'AAC ~131 kbps' if codec == 'aac' else 'Opus ~165 kbps'
         if mode == 'audio_only':
             return 'Audio: %s · Ad-free (signed-out player)' % audio_part
         hdr_label = {'auto': 'HDR Auto', 'on': 'HDR On', 'off': 'HDR Off'}.get(hdr, 'HDR Auto')
         return '%s · Video up to 4K60 DASH (%s)' % (audio_part, hdr_label)
 
+    def record_resolved_stream(self, video_id, info):
+        """Persist last resolved audio stream metadata and update Home properties."""
+        if not isinstance(info, dict):
+            return
+        payload = {
+            'video_id': str(video_id or ''),
+            'itag': int(info.get('itag') or 0),
+            'bitrate': int(info.get('bitrate') or 0),
+            'mime': str(info.get('mime') or ''),
+            'transport': str(info.get('transport') or 'direct'),
+            'tier': str(info.get('tier') or 'standard'),
+            'updated_at': time.time(),
+        }
+        self.store.set_kv('last_audio_stream', payload)
+        if self.home_win is not None:
+            self.home_win.setProperty('YTM4K.StreamItag', str(payload['itag']) if payload['itag'] else '')
+            self.home_win.setProperty('YTM4K.StreamBitrate', str(payload['bitrate']) if payload['bitrate'] else '')
+            self.home_win.setProperty('YTM4K.StreamTier', payload['tier'])
+        self.sync_auth_settings()
+
     def get_auth_summary(self, now=None):
         """Build a non-secret summary of sign-in state, credentials, validity, Premium, and quality."""
         signed_in = self._oauth_signed_in(now=now)
         cred_state = self._oauth_credential_state()
+        client_mode = self._oauth_client_mode()
         oauth_configured = bool(self.oauth.is_configured())
-        has_credentials = cred_state != 'none'
+        has_credentials = cred_state in ('configured', 'missing_secret', 'missing_client_id')
         cid_hint = self._oauth_client_id_hint()
         expired_token = (not signed_in) and self._oauth_has_expired_token(now=now)
         profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
@@ -237,12 +279,12 @@ class YTMController(object):
 
         method_map = {
             'configured': 'Google TV OAuth (Client ID + Secret saved)',
+            'builtin_tv': 'Google TV OAuth (built-in TV client)',
             'missing_secret': 'Google TV OAuth (Client ID saved, Secret missing)',
             'missing_client_id': 'Google TV OAuth (Secret saved, Client ID missing)',
             'none': 'Signed-out mode (no OAuth client)',
         }
         method_label = method_map.get(cred_state, method_map['none'])
-        quality_label = self._quality_label()
 
         account_name = ''
         account_handle = ''
@@ -262,7 +304,7 @@ class YTMController(object):
             else:
                 status_label = 'Signed out'
                 validity_label = 'Signed out (cloud library off)'
-            premium_label = 'Not signed in (does not affect streams)'
+            premium_label = 'Not signed in (standard streams active)'
         else:
             account_name = str(profile.get('account_name') or '').strip()
             account_handle = str(profile.get('account_handle') or '').strip()
@@ -297,22 +339,28 @@ class YTMController(object):
 
             if p_premium == 'yes':
                 premium = 'yes'
-                premium_label = 'Premium detected (streams stay standard tier)'
+                premium_label = 'Premium detected (256 kbps SABR enabled)'
             elif p_premium == 'no':
                 premium = 'no'
                 premium_label = 'Standard account (no YouTube Premium)'
             elif p_status in ('valid', 'partial'):
                 premium = 'unknown'
-                premium_label = 'Not reported by TV API (streams stay standard tier)'
+                premium_label = 'Not reported by TV API (attempts 256 kbps if eligible)'
             else:
                 premium = 'unverified'
                 premium_label = 'Not checked — run Verify sign-in'
+
+        quality_label = self._quality_label(signed_in=signed_in, premium=premium)
+        last_stream = self.store.get_kv('last_audio_stream')
+        if not isinstance(last_stream, dict):
+            last_stream = {}
 
         return {
             'signed_in': signed_in,
             'oauth_configured': oauth_configured,
             'has_credentials': has_credentials,
             'credential_state': cred_state,
+            'client_mode': client_mode,
             'client_id_hint': cid_hint,
             'account_name': account_name,
             'account_handle': account_handle,
@@ -322,6 +370,7 @@ class YTMController(object):
             'data_api_ok': data_api_ok,
             'tv_api_ok': tv_api_ok,
             'error': error,
+            'last_stream': last_stream,
             'status_label': status_label,
             'method_label': method_label,
             'validity_label': validity_label,
@@ -394,7 +443,12 @@ class YTMController(object):
                 self.sync_auth_settings(now=ts)
                 return self.get_auth_summary(now=ts)
 
+        client_mode = self._oauth_client_mode()
+        use_data_api = (client_mode == 'custom_gcp')
+
         def _probe_data_api(tok):
+            if not use_data_api:
+                return None, {}, ''
             fn = getattr(self.oauth, 'get_channel_info', None)
             if not callable(fn):
                 return True, {}, ''
@@ -404,7 +458,7 @@ class YTMController(object):
                 return False, {'http_status': getattr(exc, 'status', 0)}, str(exc)
 
         data_ok, channel_info, data_err = _probe_data_api(token)
-        if (not data_ok) and channel_info.get('http_status') == 401 and callable(get_token):
+        if data_ok is False and channel_info.get('http_status') == 401 and callable(get_token):
             try:
                 refreshed = get_token(now=ts, force_refresh=True)
             except Exception as exc:
@@ -431,8 +485,31 @@ class YTMController(object):
                 tv_ok = True
             except Exception as exc:
                 tv_err = str(exc)
+                if '401' in tv_err and callable(get_token):
+                    try:
+                        refreshed = get_token(now=ts, force_refresh=True)
+                    except Exception:
+                        refreshed = None
+                    if not refreshed:
+                        self.store.set_kv(AUTH_PROFILE_KV_KEY, {
+                            'status': 'invalid',
+                            'checked_at': ts,
+                            'error': 'Session rejected by YouTube (401). Sign in again.',
+                        })
+                        self.sync_auth_settings(now=ts)
+                        return self.get_auth_summary(now=ts)
+                    token = refreshed
+                    try:
+                        tv_info = tv_fn(access_token=token) or {}
+                        tv_ok = True
+                        tv_err = ''
+                    except Exception as exc2:
+                        tv_err = str(exc2)
 
-        if data_ok and tv_ok:
+        if data_ok is None:
+            status = 'valid' if tv_ok else 'error'
+            err = '' if tv_ok else (tv_err or 'TV verification failed')
+        elif data_ok and tv_ok:
             status = 'valid'
             err = ''
         elif tv_ok and not data_ok:
@@ -456,7 +533,7 @@ class YTMController(object):
             'account_handle': account_handle,
             'channel_id': str(channel_info.get('channel_id') or ''),
             'premium': premium,
-            'data_api_ok': bool(data_ok),
+            'data_api_ok': data_ok,
             'tv_api_ok': bool(tv_ok),
             'error': err,
         })
@@ -472,21 +549,32 @@ class YTMController(object):
             'Method & Credentials: %s' % s['method_label'],
         ]
         if s.get('client_id_hint'):
-            lines.append('Client ID: %s (Client Secret stored in private 0600 file)' % s['client_id_hint'])
+            lines.append('Custom Client ID: %s (Client Secret stored in private 0600 file)' % s['client_id_hint'])
         lines.append('Session Check: %s' % s['validity_label'])
         if s.get('signed_in') and s.get('checked_at'):
-            data_state = 'OK' if s.get('data_api_ok') else ('Error' if s.get('data_api_ok') is False else 'Not checked')
             tv_state = 'OK' if s.get('tv_api_ok') else ('Error' if s.get('tv_api_ok') is False else 'Not checked')
-            lines.append('API Checks: YouTube Data API v3 = %s · TVHTML5 = %s' % (data_state, tv_state))
+            if s.get('data_api_ok') is None:
+                lines.append('API Checks: TVHTML5 = %s (built-in TV client)' % tv_state)
+            else:
+                data_state = 'OK' if s.get('data_api_ok') else 'Error'
+                lines.append('API Checks: YouTube Data API v3 = %s · TVHTML5 = %s' % (data_state, tv_state))
         if s.get('error'):
             lines.append('Last Error: %s' % s['error'])
         lines.append('YouTube Premium: %s' % s['premium_label'])
         lines.append('')
         lines.append('[B]Active Playback Quality[/B]')
         lines.append('Current Tier: %s' % s['quality_label'])
-        lines.append('Audio Streams: Opus up to ~165 kbps VBR (itag 251) or AAC ~131 kbps (itag 140), ad-free.')
+        last_stream = s.get('last_stream') or {}
+        if last_stream.get('itag'):
+            kbps = int(round(float(last_stream.get('bitrate') or 0) / 1000.0))
+            lines.append('Last Played Stream: itag %d (%d kbps, %s, %s)' % (
+                int(last_stream['itag']), kbps,
+                last_stream.get('transport') or 'direct',
+                last_stream.get('tier') or 'standard',
+            ))
+        lines.append('Premium Audio: Opus 256 kbps (itag 774) or AAC 256 kbps (itag 141) via self-contained TVHTML5 SABR when signed in with Premium.')
+        lines.append('Standard / Fallback Audio: Opus ~165 kbps (itag 251) or AAC ~131 kbps (itag 140), ad-free.')
         lines.append('Video Streams: Up to 4K60 / HDR10 DASH with SponsorBlock (when video mode is active).')
-        lines.append('Premium Audio Note: YTM4K plays signed-out direct streams. YouTube Music Premium 256 kbps streams (itag 141 / 774) are not used even when signed in with Premium.')
         lines.append('')
         lines.append('[B]Features Active Now[/B]')
         lines.append('- Catalog search, Charts, New Releases, Moods & Genres, Radio mixes, Synced lyrics')
@@ -494,10 +582,11 @@ class YTMController(object):
         lines.append('- Web-Cast remote, LAN multi-room switcher, and DIAL / TV-code casting')
         if s.get('signed_in'):
             lines.append('- Cloud Liked Songs, Library Playlists, Library Albums, and Library Artists')
-            lines.append('- Private playlists and Like / Unlike sync back to YouTube Music')
+            lines.append('- Private playlists, Like / Unlike sync, and automatic 256 kbps Premium SABR audio')
         else:
             lines.append('')
-            lines.append('[B]Unlocked By Signing In (Optional)[/B]')
+            lines.append('[B]Unlocked By Signing In[/B]')
+            lines.append('- Automatic 256 kbps YouTube Music Premium audio (Opus 774 / AAC 141) via SABR')
             lines.append('- Cloud Liked Songs, Library Playlists, Library Albums, and Library Artists')
             lines.append('- Private playlists and Like / Unlike sync back to YouTube Music')
         return '\n'.join(lines)
@@ -509,23 +598,19 @@ class YTMController(object):
             'Current State: %s' % s['status_label'],
             'Active Quality: %s' % s['quality_label'],
             '',
-            '[B]Signed-Out Mode (Default — Zero Setup)[/B]',
+            '[B]Signed-Out Mode (Zero Setup)[/B]',
             '- Full YouTube Music catalog: Search, Charts, New Releases, Moods & Genres, Artist All Tracks, and Radio mixes.',
             '- Personal features stored locally on Kodi: Favorites, Local Playlists, Listen History, Quick Picks, and Listen Again.',
-            '- Synced lyrics, Web-Cast phone remote, LAN multi-room switcher, and phone casting (DIAL / TV code).',
-            '- Ad-free playback: Opus up to ~165 kbps VBR or AAC ~131 kbps audio, and up to 4K60 / HDR10 DASH music videos.',
+            '- Ad-free playback: Opus up to ~165 kbps VBR (itag 251) or AAC ~131 kbps (itag 140), and up to 4K60 / HDR10 DASH music videos.',
             '',
-            '[B]Signed-In Mode (Google TV OAuth — Optional)[/B]',
-            '- Adds your cloud Liked Songs (merged with local favorites).',
-            '- Adds your cloud Library Playlists, Library Albums, and Library Artists & Subscriptions.',
-            '- Allows playback of private YouTube playlists via YouTube Data API v3.',
-            '- Syncs Like and Unlike actions back to YouTube Music and seeds Quick Picks from Liked Songs.',
-            '- Trade-off: Requires creating a personal Google Cloud "TVs and Limited Input devices" OAuth Client ID and Client Secret with YouTube Data API v3 enabled.',
+            '[B]Signed-In Mode (Google TV OAuth — One-Scan QR)[/B]',
+            '- Scan one QR code on your phone and tap Allow. The TV closes automatically.',
+            '- Unlocks automatic 256 kbps YouTube Music Premium audio (Opus itag 774 or AAC itag 141) via YTM4K built-in SABR + QuickJS engine, with automatic fallback to standard audio if unavailable.',
+            '- Adds your cloud Liked Songs, Library Playlists, Library Albums, Library Artists & Subscriptions, private playlists, and Like / Unlike sync.',
             '',
-            '[B]What Signing In Does NOT Change[/B]',
-            '- Stream quality is identical signed out and signed in (Opus ~165 kbps / AAC ~131 kbps audio, up to 4K60 video).',
-            '- Playback always uses signed-out direct-URL player clients without ads. YouTube Music Premium 256 kbps audio (itag 141 / 774) is not used.',
-            '- Catalog search and browse still use signed-out WEB_REMIX because Google blocks OAuth bearer tokens on WEB_REMIX.',
+            '[B]Optional Custom Google Cloud OAuth Client[/B]',
+            '- Not needed for normal sign-in, library access, or 256 kbps Premium playback.',
+            '- If you supply a custom Google Cloud TV OAuth Client ID and Secret, publish the OAuth consent screen to "In production" in Google Cloud Console (Google expires "Testing" refresh tokens after 7 days).',
         ]
         return '\n'.join(lines)
 

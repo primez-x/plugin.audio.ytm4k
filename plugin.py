@@ -245,6 +245,7 @@ class YTMPlugin(object):
             self.store,
             client_id=gui_cid,
             client_secret='',
+            allow_builtin=True,
         )
         self.client = client or innertube.YTMClient(
             language=self.addon.getSetting('language') or 'en',

@@ -256,8 +256,8 @@ class RequestShapeTests(unittest.TestCase):
         opener = FakeOpener((on('player'), {'playabilityStatus': {'status': 'ERROR'}}))
         self.assertEqual(list(YTMClient(opener=opener).player_responses(vid('a'))), [])
         self.assertEqual([call['body']['context']['client']['clientName'] for call in opener.calls],
-                         ['ANDROID', 'IOS', 'ANDROID_VR'])
-        self.assertEqual([call['body'].get('params') for call in opener.calls], ['2AMB', '2AMB', None])
+                         ['ANDROID', 'IOS'])
+        self.assertEqual([call['body'].get('params') for call in opener.calls], ['2AMB', '2AMB'])
         self.assertTrue(all(call['url'].startswith('https://www.youtube.com/youtubei/v1/player?key=')
                             for call in opener.calls))
         self.assertEqual(opener.calls[0]['body']['videoId'], vid('a'))
@@ -834,12 +834,11 @@ class PlaybackTests(unittest.TestCase):
     def test_skips_ciphered_and_unplayable_clients(self):
         opener = FakeOpener(by_client(
             ANDROID=player(audio_format(251, OPUS, 140000, url=False)),
-            IOS=player(status='LOGIN_REQUIRED'),
-            ANDROID_VR=player(audio_format(251, OPUS, 140000))))
+            IOS=player(audio_format(251, OPUS, 140000))))
         stream = YTMClient(opener=opener).resolve_audio_stream(vid('a'))
-        self.assertEqual(stream['client'], 'android_vr')
+        self.assertEqual(stream['client'], 'ios_testsuite')
         self.assertEqual(stream['headers']['User-Agent'],
-                         innertube.CLIENTS['android_vr']['headers']['User-Agent'])
+                         innertube.CLIENTS['ios_testsuite']['headers']['User-Agent'])
 
     def test_network_failure_of_one_client_tries_next(self):
         def reply(call):

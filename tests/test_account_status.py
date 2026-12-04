@@ -224,7 +224,7 @@ class AccountStatusControllerTests(unittest.TestCase):
         self.assertEqual(summary['premium'], 'yes')
         self.assertIn('Matt Music', summary['status_label'])
         self.assertIn('Premium detected', summary['premium_label'])
-        self.assertIn('standard tier', summary['premium_label'])
+        self.assertIn('256 kbps SABR', summary['premium_label'])
         self.assertIn('AAC', summary['quality_label'])
         self.assertIn('4K60', summary['quality_label'])
         self.assertIn('HDR On', summary['quality_label'])
