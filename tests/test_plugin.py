@@ -162,9 +162,12 @@ def _install_kodi_stubs(profile_dir, settings=None):
     xbmcplugin.entries = []
     xbmcplugin.resolved = []
     xbmcplugin.contents = []
+    xbmcplugin.end_calls = []
     xbmcplugin.setContent = lambda h, c: xbmcplugin.contents.append(c)
     xbmcplugin.addDirectoryItem = lambda h, u, li, isFolder=False, totalItems=0: xbmcplugin.entries.append((u, li, isFolder))
-    xbmcplugin.endOfDirectory = lambda h, succeeded=True: None
+    xbmcplugin.endOfDirectory = lambda h, succeeded=True, updateListing=False, cacheToDisc=True: xbmcplugin.end_calls.append(
+        {'succeeded': succeeded, 'updateListing': updateListing, 'cacheToDisc': cacheToDisc}
+    )
     xbmcplugin.setResolvedUrl = lambda h, ok, li: xbmcplugin.resolved.append((ok, li))
 
     xbmcvfs = types.ModuleType('xbmcvfs')
@@ -500,6 +503,17 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(requested_limits, [200])
         self.assertEqual(len(xp.entries), 200)
         self.assertTrue(any('SyncLibrary' in cmd for cmd in builtins))
+
+    def test_dynamic_directories_disable_kodi_disk_archive_cache(self):
+        plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
+        plug.store.cache_set('lib:liked', {'tracks': [
+            {'type': 'track', 'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'album': '', 'duration': 337, 'thumbnail': ''}
+        ], 'complete': True}, ttl=900)
+        for route in ('plugin://plugin.audio.ytm4k/', 'plugin://plugin.audio.ytm4k/liked/', 'plugin://plugin.audio.ytm4k/home'):
+            xp.end_calls.clear()
+            plug.dispatch(route, 1)
+            self.assertEqual(len(xp.end_calls), 1)
+            self.assertFalse(xp.end_calls[0]['cacheToDisc'], 'route %s must pass cacheToDisc=False' % route)
 
 
 if __name__ == '__main__':

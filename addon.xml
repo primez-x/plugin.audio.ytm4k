@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.2" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.3" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,11 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.2
+        <news>v0.4.3
+- Disable Kodi disk archive caching (cacheToDisc=False) on YTM4K dynamic directories so Kodi always loads current SQLite-cached Liked Songs, playlists, playback mode, and account state instead of serving stale .fi snapshots.
+- Reuse each track query string across play, alternate-mode, and lyrics context items to speed up large directory builds.
+
+v0.4.2
 - Remove the 200-song cap on Liked Songs (sync up to 5,000 tracks) and raise cloud playlist and library collection limits (2,000 tracks per playlist, 500 playlists, albums, and artists).
 - Add background SQLite library sync with stale-while-revalidate reads so Liked Songs, Playlists, Albums, and Artists open immediately from local cache instead of blocking on YouTube pagination.
 - Add gzip compression on InnerTube responses (3.85 MB down to ~101 KB per Liked Songs page) and optimize track directory rendering with hoisted strings, single-pass compact JSON, and batched xbmcplugin.addDirectoryItems().
