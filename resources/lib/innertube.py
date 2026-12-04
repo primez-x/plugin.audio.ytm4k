@@ -46,6 +46,12 @@ _TESTSUITE_PARAMS = '2AMB'
 WEB_USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                   '(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36')
 TV_USER_AGENT = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+TV_PLAYER_USER_AGENT = (
+    'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 '
+    '(KHTML, like Gecko) Version/5.0 TV Safari/538.1'
+)
+TV_PLAYER_CLIENT_VERSION = '7.20261202.16.00'
+PREMIUM_PROBE_VIDEO_ID = 'khnokW3Mw24'
 
 CLIENTS = {
     'web_remix': {
@@ -730,12 +736,19 @@ def _parse_account_menu(data):
         byline = _text(header.get('accountByline')) or byline
         break
     if not name:
+        first_item = None
         for _, item in _find(data, ('accountItemRenderer',)):
+            if first_item is None:
+                first_item = item
             if item.get('isSelected'):
                 name = _text(item.get('accountName')) or name
                 handle = _text(item.get('channelHandle')) or handle
                 byline = _text(item.get('accountByline')) or byline
                 break
+        if not name and first_item is not None:
+            name = _text(first_item.get('accountName')) or name
+            handle = _text(first_item.get('channelHandle')) or handle
+            byline = _text(first_item.get('accountByline')) or byline
     if handle and not handle.startswith('@'):
         handle = '@' + handle
 
@@ -1264,7 +1277,7 @@ class YTMClient(object):
         token = access_token or self._tv_token()
         if not token:
             return {}
-        data = self._post('tvhtml5', 'account/account_menu', {}, token=token, hl='en')
+        data = self._post('tvhtml5', 'account/accounts_list', {}, token=token, hl='en')
         return _parse_account_menu(data)
 
     # --- Playback stream resolution ---
@@ -1301,39 +1314,34 @@ class YTMClient(object):
 
         return rank
 
-    def resolve_tv_premium_audio(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=True):
-        """Try authenticated TVHTML5 player for 256 kbps Premium audio (itag 774 / 141)."""
-        token = self._tv_token()
-        if not token:
-            return None
-        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+    def _tv_player_request(self, video_id, token, js_solver=None):
+        """Request authenticated TVHTML5 player payload using Samsung SmartTV YTM origin."""
         sts = 20788
+        client_version = TV_PLAYER_CLIENT_VERSION
         if js_solver is not None:
             try:
                 sts = int(js_solver.get_sts() or 20788)
             except Exception:
                 sts = 20788
+            get_ver = getattr(js_solver, 'get_client_version', None)
+            if callable(get_ver):
+                try:
+                    client_version = str(get_ver() or TV_PLAYER_CLIENT_VERSION)
+                except Exception:
+                    client_version = TV_PLAYER_CLIENT_VERSION
 
-        tv_cfg = CLIENTS['tvhtml5']
-        client_obj = dict(
-            tv_cfg['client'],
-            hl=self.language,
-            gl=self.region,
-            userAgent=TV_USER_AGENT,
-            deviceCategory='TV',
-            clientFormFactor='LARGE_FORM_FACTOR',
-        )
         payload = {
             'context': {
-                'client': client_obj,
-                'user': {'lockedSafetyMode': False, 'audioQuality': 'AUDIO_QUALITY_HIGH'},
-                'request': {
-                    'useSsl': True,
-                    'internalExperimentFlags': [
-                        {'key': 'tv_high_quality_audio', 'value': 'true'},
-                        {'key': 'html5_audio_quality', 'value': 'high'},
-                    ],
+                'client': {
+                    'clientName': 'TVHTML5',
+                    'clientVersion': client_version,
+                    'hl': self.language,
+                    'gl': self.region,
+                    'deviceMake': 'Samsung',
+                    'deviceModel': 'SmartTV',
+                    'userAgent': TV_PLAYER_USER_AGENT,
                 },
+                'user': {'lockedSafetyMode': False},
             },
             'videoId': video_id,
             'contentCheckOk': True,
@@ -1341,8 +1349,6 @@ class YTMClient(object):
             'playbackContext': {
                 'contentPlaybackContext': {
                     'signatureTimestamp': sts,
-                    'audioQualityPreference': 'AUDIO_QUALITY_HIGH',
-                    'html5Preference': 'HTML5_PREF_WANTS',
                 },
             },
         }
@@ -1350,15 +1356,49 @@ class YTMClient(object):
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + token,
             'X-Goog-Request-Time': str(int(time.time())),
-            'Origin': 'https://www.youtube.com',
+            'User-Agent': TV_PLAYER_USER_AGENT,
+            'Origin': 'https://music.youtube.com',
+            'X-Origin': 'https://music.youtube.com',
+            'X-YouTube-Client-Name': '7',
+            'X-YouTube-Client-Version': client_version,
         }
-        headers.update(tv_cfg['headers'])
-        url = tv_cfg['url'].format(endpoint='player', key='')
+        url = MUSIC_URL.format(endpoint='player', key=WEB_REMIX_KEY)
         try:
             raw = self._opener(url, json.dumps(payload).encode('utf-8'), headers, TIMEOUT)
             data = json.loads(raw.decode('utf-8'))
         except (OSError, ValueError):
+            return None, client_version
+        if not isinstance(data, dict):
+            return None, client_version
+        return data, client_version
+
+    def probe_premium_audio(self, access_token=None, js_solver=None, probe_video_id=PREMIUM_PROBE_VIDEO_ID):
+        """Probe whether the signed-in TVHTML5 session offers 256 kbps Premium formats."""
+        token = access_token or self._tv_token()
+        if not token:
+            return 'unknown'
+        data, _cv = self._tv_player_request(probe_video_id, token, js_solver=js_solver)
+        if not isinstance(data, dict) or _get(data, 'playabilityStatus', 'status') != 'OK':
+            return 'unknown'
+        audio_formats = [
+            fmt for fmt in _list(_get(data, 'streamingData', 'adaptiveFormats'))
+            if isinstance(fmt, dict) and _str(fmt.get('mimeType')).startswith('audio/')
+        ]
+        if not audio_formats:
+            return 'unknown'
+        has_premium = any(
+            fmt.get('itag') in PREMIUM_AUDIO_ITAGS or _int(fmt.get('bitrate')) >= 220000
+            for fmt in audio_formats
+        )
+        return 'yes' if has_premium else 'no'
+
+    def resolve_tv_premium_audio(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=True):
+        """Try authenticated TVHTML5 player for 256 kbps Premium audio (itag 774 / 141)."""
+        token = self._tv_token()
+        if not token:
             return None
+        preferred = 'aac' if preferred_codec == 'aac' else 'opus'
+        data, client_version = self._tv_player_request(video_id, token, js_solver=js_solver)
         if not isinstance(data, dict) or _get(data, 'playabilityStatus', 'status') != 'OK':
             return None
 
@@ -1384,6 +1424,8 @@ class YTMClient(object):
         duration = (_seconds(_str(best.get('approxDurationMs'))) // 1000
                     or _seconds(_get(data, 'videoDetails', 'lengthSeconds')))
         bitrate = _int(best.get('bitrate'))
+        raw_cl = _str(best.get('contentLength'))
+        content_length = int(raw_cl) if (raw_cl.isascii() and raw_cl.isdigit()) else _int(best.get('contentLength'))
 
         # 1. Direct URL or signatureCipher when present.
         direct_url = _str(best.get('url'))
@@ -1399,7 +1441,7 @@ class YTMClient(object):
                 'itag': itag,
                 'bitrate': bitrate,
                 'duration': duration,
-                'headers': {'User-Agent': TV_USER_AGENT},
+                'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                 'client': 'tvhtml5',
                 'transport': 'direct',
                 'tier': 'premium_256k',
@@ -1415,7 +1457,7 @@ class YTMClient(object):
                     'itag': itag,
                     'bitrate': bitrate,
                     'duration': duration,
-                    'headers': {'User-Agent': TV_USER_AGENT},
+                    'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                     'client': 'tvhtml5',
                     'transport': 'direct',
                     'tier': 'premium_256k',
@@ -1446,10 +1488,11 @@ class YTMClient(object):
                 'xtags': _str(best.get('xtags')),
                 'bitrate': bitrate,
                 'duration': duration,
-                'client_version': tv_cfg['client']['clientVersion'],
+                'content_length': content_length,
+                'client_version': client_version,
                 'hl': self.language,
                 'gl': self.region,
-                'headers': {'User-Agent': TV_USER_AGENT},
+                'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                 'client': 'tvhtml5',
                 'tier': 'premium_256k',
             }

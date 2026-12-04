@@ -153,13 +153,16 @@ class SabrProtocolTests(unittest.TestCase):
             'last_modified': 1700000000000000,
             'xtags': '',
             'duration': 10,
-            'client_version': '7.20250923.13.00',
+            'client_version': '7.20261202.16.00',
             'hl': 'en',
             'gl': 'US',
             'headers': {'User-Agent': 'TestTV'},
         }
-        data = sabr.fetch_sabr_audio(desc, post_fn=fake_post)
+        streamed_chunks = []
+        data = sabr.fetch_sabr_audio(desc, post_fn=fake_post, on_chunk=streamed_chunks.append)
         self.assertEqual(data, b'WEBM_INIT_AUDIO_PART_1_AUDIO_PART_2')
+        self.assertEqual(b''.join(streamed_chunks), data)
+        self.assertGreaterEqual(len(streamed_chunks), 2)
         self.assertTrue(calls[1].startswith('https://rr9.googlevideo.com/videoplayback?'))
 
     def test_sabr_fetcher_raises_on_http_403(self):
@@ -205,6 +208,32 @@ class JsSolverTests(unittest.TestCase):
         finally:
             solver.close()
 
+    def test_solver_extracts_and_caches_tv_client_version(self):
+        import js_solver
+        store = store_mod.Store(self.tmp.name)
+        tv_html = (
+            '{"INNERTUBE_CLIENT_VERSION":"7.20261202.16.00",'
+            '"jsUrl":"/s/player/abc12345/tv-player-ias.vflset/tv-player-ias.js"}'
+        )
+        # Pre-seed preprocessed file so _discover_tv_player skips QuickJS preprocess.
+        ejs_dir = os.path.join(self.tmp.name, 'ejs')
+        os.makedirs(ejs_dir, exist_ok=True)
+        with open(os.path.join(ejs_dir, 'preprocessed_abc12345.js'), 'w', encoding='utf-8') as fh:
+            fh.write('_result.n = function(v) { return v; };')
+
+        def fake_fetch(url):
+            if url.endswith('/tv'):
+                return tv_html
+            return 'signatureTimestamp:20999'
+
+        solver = js_solver.YouTubeJsSolver(
+            addon_path=ROOT, profile_dir=self.tmp.name, store=store, fetcher=fake_fetch,
+        )
+        self.assertEqual(solver.get_client_version(), '7.20261202.16.00')
+        self.assertEqual(solver.get_sts(), 20999)
+        meta = store.get_kv('tv_player_meta')
+        self.assertEqual(meta.get('client_version'), '7.20261202.16.00')
+
 
 class BuiltinOAuthAndInnertubePremiumTests(unittest.TestCase):
     def setUp(self):
@@ -248,6 +277,13 @@ class BuiltinOAuthAndInnertubePremiumTests(unittest.TestCase):
             cname = body['context']['client']['clientName']
             if cname == 'TVHTML5':
                 self.assertEqual(headers.get('Authorization'), 'Bearer tv-tok')
+                self.assertIn('music.youtube.com/youtubei/v1/player', url)
+                self.assertIn('key=', url)
+                self.assertEqual(headers.get('Origin'), 'https://music.youtube.com')
+                self.assertEqual(headers.get('X-Origin'), 'https://music.youtube.com')
+                self.assertEqual(body['context']['client'].get('deviceMake'), 'Samsung')
+                self.assertEqual(body['context']['client'].get('deviceModel'), 'SmartTV')
+                self.assertEqual(body['context']['client'].get('clientVersion'), '7.20261202.16.00')
                 return json.dumps({
                     'playabilityStatus': {'status': 'OK'},
                     'playerConfig': {
@@ -261,8 +297,8 @@ class BuiltinOAuthAndInnertubePremiumTests(unittest.TestCase):
                         'serverAbrStreamingUrl': 'https://rr1.googlevideo.com/videoplayback?n=rawN&expire=9999',
                         'adaptiveFormats': [
                             {'itag': 251, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 160000, 'approxDurationMs': '210000'},
-                            {'itag': 774, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 256000, 'lastModified': '1700000000000000', 'approxDurationMs': '210000'},
-                            {'itag': 141, 'mimeType': 'audio/mp4; codecs="mp4a.40.2"', 'bitrate': 256000, 'lastModified': '1700000000000000', 'approxDurationMs': '210000'},
+                            {'itag': 774, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 256000, 'contentLength': '11871389', 'lastModified': '1700000000000000', 'approxDurationMs': '210000'},
+                            {'itag': 141, 'mimeType': 'audio/mp4; codecs="mp4a.40.2"', 'bitrate': 256000, 'contentLength': '10868071', 'lastModified': '1700000000000000', 'approxDurationMs': '210000'},
                         ],
                     },
                 }).encode('utf-8')
@@ -279,6 +315,9 @@ class BuiltinOAuthAndInnertubePremiumTests(unittest.TestCase):
             def get_sts(self):
                 return 20788
 
+            def get_client_version(self):
+                return '7.20261202.16.00'
+
             def decipher_url(self, u):
                 return u.replace('n=rawN', 'n=solvedN')
 
@@ -287,12 +326,54 @@ class BuiltinOAuthAndInnertubePremiumTests(unittest.TestCase):
         self.assertEqual(opus_info['transport'], 'sabr')
         self.assertEqual(opus_info['itag'], 774)
         self.assertEqual(opus_info['tier'], 'premium_256k')
+        self.assertEqual(opus_info['content_length'], 11871389)
         self.assertIn('n=solvedN', opus_info['sabr_url'])
 
         aac_info = client.resolve_audio_stream('khnokW3Mw24', preferred_codec='aac', js_solver=_FakeSolver(), allow_sabr=True)
         self.assertEqual(aac_info['transport'], 'sabr')
         self.assertEqual(aac_info['itag'], 141)
         self.assertEqual(aac_info['tier'], 'premium_256k')
+        self.assertEqual(aac_info['content_length'], 10868071)
+
+    def test_probe_premium_audio_distinguishes_premium_standard_and_unknown(self):
+        self.store.save_oauth({
+            'access_token': 'tv-tok',
+            'refresh_token': 'tv-ref',
+            'expires_at': 9999999999.0,
+        })
+        mgr = oauth.OAuthManager(self.store, allow_builtin=True)
+
+        prem_client = innertube.YTMClient(
+            oauth=mgr,
+            opener=lambda u, d, h, t: json.dumps({
+                'playabilityStatus': {'status': 'OK'},
+                'streamingData': {'adaptiveFormats': [
+                    {'itag': 251, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 160000},
+                    {'itag': 774, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 309000},
+                ]},
+            }).encode('utf-8'),
+        )
+        self.assertEqual(prem_client.probe_premium_audio(), 'yes')
+
+        std_client = innertube.YTMClient(
+            oauth=mgr,
+            opener=lambda u, d, h, t: json.dumps({
+                'playabilityStatus': {'status': 'OK'},
+                'streamingData': {'adaptiveFormats': [
+                    {'itag': 251, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 160000},
+                    {'itag': 140, 'mimeType': 'audio/mp4; codecs="mp4a.40.2"', 'bitrate': 131000},
+                ]},
+            }).encode('utf-8'),
+        )
+        self.assertEqual(std_client.probe_premium_audio(), 'no')
+
+        err_client = innertube.YTMClient(
+            oauth=mgr,
+            opener=lambda u, d, h, t: json.dumps({
+                'playabilityStatus': {'status': 'UNPLAYABLE'},
+            }).encode('utf-8'),
+        )
+        self.assertEqual(err_client.probe_premium_audio(), 'unknown')
 
 
 class AudioProxySabrAndFallbackTests(unittest.TestCase):
@@ -409,6 +490,80 @@ class AudioProxySabrAndFallbackTests(unittest.TestCase):
             self.assertIn(('sabrOK00001', 774, 'premium_256k'), recorded)
             self.assertIn(('sabrFAIL001', 251, 'standard'), recorded)
         finally:
+            srv.shutdown()
+            srv.server_close()
+            proxy.close()
+
+    def test_proxy_streams_sabr_progressively_before_download_completes(self):
+        chunk1 = b'CHUNK_ONE_HEADER_'
+        chunk2 = b'CHUNK_TWO_PAYLOAD'
+        full_body = chunk1 + chunk2
+        allow_chunk2 = threading.Event()
+        chunk2_released = threading.Event()
+
+        def sabr_resolver(vid):
+            return {
+                'transport': 'sabr',
+                'sabr_url': 'https://rr1.googlevideo.com/videoplayback?n=prog',
+                'ustreamer_config': base64.b64encode(b'U' * 32).decode('ascii'),
+                'itag': 774,
+                'bitrate': 309000,
+                'mime': 'audio/webm',
+                'duration': 10,
+                'content_length': len(full_body),
+                'tier': 'premium_256k',
+                'headers': {'User-Agent': 'TestTV'},
+            }
+
+        def progressive_fetch(desc, cancel_event=None, on_chunk=None):
+            if on_chunk is not None:
+                on_chunk(chunk1)
+            allow_chunk2.wait(timeout=5.0)
+            chunk2_released.set()
+            if on_chunk is not None:
+                on_chunk(chunk2)
+            return full_body
+
+        proxy = audio_proxy.AudioProxyManager(
+            resolver=sabr_resolver,
+            sabr_fetcher=progressive_fetch,
+        )
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                proxy.serve_request(self, self.path.split('/')[-1])
+
+            def do_HEAD(self):
+                proxy.serve_request(self, self.path.split('/')[-1])
+
+        srv = HTTPServer(('127.0.0.1', 0), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection('127.0.0.1', srv.server_address[1], timeout=5)
+            conn.request('GET', '/audio/progSABR001')
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(int(resp.getheader('Content-Length')), len(full_body))
+            # First chunk MUST arrive before chunk 2 is unblocked.
+            first = resp.read(len(chunk1))
+            self.assertEqual(first, chunk1)
+            self.assertFalse(chunk2_released.is_set())
+            allow_chunk2.set()
+            rest = resp.read()
+            self.assertEqual(rest, chunk2)
+
+            # Subsequent Range seek serves straight from RAM cache.
+            conn.request('GET', '/audio/progSABR001', headers={'Range': 'bytes=6-16'})
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 206)
+            self.assertEqual(r2.read(), full_body[6:17])
+            conn.close()
+        finally:
+            allow_chunk2.set()
             srv.shutdown()
             srv.server_close()
             proxy.close()

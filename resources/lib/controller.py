@@ -397,11 +397,13 @@ class YTMController(object):
         return changed
 
     def auth_verification_stale(self, now=None):
-        """Return True when signed in and live verification is missing or older than AUTH_VERIFY_TTL."""
+        """Return True when signed in and live verification is missing, errored, or expired."""
         if not self._oauth_signed_in(now=now):
             return False
         profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
         if not isinstance(profile, dict) or not profile.get('checked_at'):
+            return True
+        if profile.get('status') not in ('valid', 'partial'):
             return True
         ts = time.time() if now is None else now
         return (ts - float(profile.get('checked_at') or 0.0)) >= AUTH_VERIFY_TTL
@@ -525,6 +527,15 @@ class YTMController(object):
         account_name = str(tv_info.get('name') or channel_info.get('title') or '').strip()
         account_handle = str(tv_info.get('handle') or channel_info.get('handle') or '').strip()
         premium = str(tv_info.get('premium') or 'unknown') if tv_ok else 'unknown'
+        if tv_ok and premium == 'unknown':
+            probe_fn = getattr(self.client, 'probe_premium_audio', None)
+            if callable(probe_fn):
+                try:
+                    probed = str(probe_fn(access_token=token) or 'unknown')
+                    if probed in ('yes', 'no'):
+                        premium = probed
+                except Exception:
+                    pass
 
         self.store.set_kv(AUTH_PROFILE_KV_KEY, {
             'status': status,

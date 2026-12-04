@@ -328,9 +328,11 @@ class YTMPlugin(object):
         playback_mode = normalize_playback_mode(self._get_setting('playback_mode', 'audio_only'))
         norm_tracks = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
 
-        # Cache track list briefly for fast-start queue play
+        # In video modes, use play_queue so items load into PLAYLIST_VIDEO instead of PLAYLIST_MUSIC.
+        # In audio_only mode, emit native IsPlayable=true track URLs so Kodi queues the directory
+        # atomically in C++ without Python playlist rebuild loops or multi-click race conditions.
         ctx_key = ''
-        if list_context and norm_tracks:
+        if list_context and norm_tracks and playback_mode != 'audio_only':
             ctx_key = 'listctx:' + list_context
             self.store.cache_set(ctx_key, norm_tracks, ttl=1800)
 
@@ -554,9 +556,15 @@ class YTMPlugin(object):
 
     def _finish_sign_in(self):
         self.store.cache_delete('home:')
+        self.ctrl.sync_auth_settings()
         summary = self.ctrl.verify_account()
         acct = summary.get('account_name') or summary.get('account_handle')
-        self._notify(('Signed in as %s' % acct) if acct else 'Google TV OAuth signed in')
+        if acct and summary.get('premium') == 'yes':
+            self._notify('Signed in as %s — Premium 256 kbps ready' % acct)
+        elif acct:
+            self._notify('Signed in as %s' % acct)
+        else:
+            self._notify('Google TV OAuth signed in')
         self.xbmc.executebuiltin('Container.Refresh')
 
     def _auth_start(self):

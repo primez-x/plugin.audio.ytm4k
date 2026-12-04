@@ -12,6 +12,7 @@
 """
 
 import base64
+import http.client
 import re
 import urllib.error
 import urllib.parse
@@ -22,7 +23,11 @@ SABR_TIMEOUT = 20
 MAX_REDIRECTS = 8
 MAX_REQUESTS = 120
 MAX_TRACK_BYTES = 48 * 1024 * 1024
-TV_USER_AGENT = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+TV_USER_AGENT = (
+    'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 '
+    '(KHTML, like Gecko) Version/5.0 TV Safari/538.1'
+)
+DEFAULT_CLIENT_VERSION = '7.20261202.16.00'
 _REDIRECT_URL_RE = re.compile(r'https://[^/\s]+/videoplayback\?[^\x00-\x1f\s"\']+')
 
 
@@ -302,6 +307,59 @@ def demux_ump(raw_bytes, target_itag):
     }
 
 
+class _KeepAlivePoster(object):
+    """Reuse one HTTP/1.1 keep-alive connection across sequential SABR chunk POSTs."""
+
+    def __init__(self):
+        self._scheme = ''
+        self._host = ''
+        self._conn = None
+
+    def _connect(self, scheme, host, timeout):
+        self.close()
+        cls = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
+        self._conn = cls(host, timeout=timeout)
+        self._scheme = scheme
+        self._host = host
+
+    def __call__(self, url, body, headers, timeout):
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme or 'https'
+        host = parsed.netloc
+        path = parsed.path or '/'
+        if parsed.query:
+            path = path + '?' + parsed.query
+        req_headers = dict(headers)
+        req_headers['Connection'] = 'keep-alive'
+
+        for attempt in range(2):
+            if self._conn is None or self._scheme != scheme or self._host != host:
+                self._connect(scheme, host, timeout)
+            try:
+                self._conn.request('POST', path, body=body, headers=req_headers)
+                resp = self._conn.getresponse()
+                status = int(resp.status or 200)
+                raw = resp.read()
+                if (resp.getheader('Connection') or '').lower() == 'close':
+                    self.close()
+                return status, raw
+            except (OSError, http.client.HTTPException):
+                self.close()
+                if attempt:
+                    raise
+
+    def close(self):
+        conn = self._conn
+        self._conn = None
+        self._scheme = ''
+        self._host = ''
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _default_post(url, body, headers, timeout):
     req = urllib.request.Request(url, data=body, headers=headers, method='POST')
     try:
@@ -331,7 +389,7 @@ def _with_sabr_params(url, rn):
     ))
 
 
-def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_TRACK_BYTES):
+def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_TRACK_BYTES, on_chunk=None):
     """Download complete audio bytes for a SABR stream descriptor, raising SabrError on failure."""
     sabr_url = str(descriptor.get('sabr_url') or '').strip()
     ustreamer_bytes = _decode_ustreamer(descriptor.get('ustreamer_config'))
@@ -339,17 +397,23 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
     if not sabr_url or not ustreamer_bytes or itag <= 0:
         raise SabrError('Incomplete SABR stream descriptor')
 
-    poster = post_fn or _default_post
+    owned_poster = None
+    if post_fn is not None:
+        poster = post_fn
+    else:
+        owned_poster = _KeepAlivePoster()
+        poster = owned_poster
+
     last_modified = int(descriptor.get('last_modified') or 0)
     xtags = str(descriptor.get('xtags') or '')
     duration_ms = max(0, int(descriptor.get('duration') or 0) * 1000)
-    client_version = str(descriptor.get('client_version') or '7.20250923.13.00')
+    client_version = str(descriptor.get('client_version') or DEFAULT_CLIENT_VERSION)
     hl = str(descriptor.get('hl') or 'en')
     gl = str(descriptor.get('gl') or 'US')
     headers = {
         'User-Agent': (descriptor.get('headers') or {}).get('User-Agent') or TV_USER_AGENT,
-        'Origin': 'https://www.youtube.com',
-        'Referer': 'https://www.youtube.com/tv',
+        'Origin': 'https://music.youtube.com',
+        'Referer': 'https://music.youtube.com/',
         'Content-Type': 'application/x-protobuf',
     }
 
@@ -362,76 +426,85 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
     empty_count = 0
     out = bytearray()
 
-    for rn in range(1, MAX_REQUESTS + 1):
-        if cancel_event is not None and cancel_event.is_set():
-            raise SabrError('SABR download cancelled')
+    try:
+        for rn in range(1, MAX_REQUESTS + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise SabrError('SABR download cancelled')
 
-        req_bytes = build_abr_request(
-            itag=itag,
-            ustreamer_bytes=ustreamer_bytes,
-            player_time_ms=target_ms,
-            last_modified=last_modified,
-            xtags=xtags,
-            has_init=has_init,
-            playback_cookie=playback_cookie,
-            client_version=client_version,
-            hl=hl,
-            gl=gl,
-        )
-        try:
-            status, raw = poster(_with_sabr_params(current_url, rn), req_bytes, headers, SABR_TIMEOUT)
-        except OSError as exc:
-            raise SabrError('SABR HTTP failed: %s' % exc) from exc
+            req_bytes = build_abr_request(
+                itag=itag,
+                ustreamer_bytes=ustreamer_bytes,
+                player_time_ms=target_ms,
+                last_modified=last_modified,
+                xtags=xtags,
+                has_init=has_init,
+                playback_cookie=playback_cookie,
+                client_version=client_version,
+                hl=hl,
+                gl=gl,
+            )
+            try:
+                status, raw = poster(_with_sabr_params(current_url, rn), req_bytes, headers, SABR_TIMEOUT)
+            except (OSError, http.client.HTTPException) as exc:
+                raise SabrError('SABR HTTP failed: %s' % exc) from exc
 
-        if status != 200:
-            raise SabrError('SABR endpoint returned HTTP %d' % status)
+            if status != 200:
+                raise SabrError('SABR endpoint returned HTTP %d' % status)
 
-        demuxed = demux_ump(raw, target_itag=itag)
-        if demuxed['playback_cookie']:
-            playback_cookie = demuxed['playback_cookie']
+            demuxed = demux_ump(raw, target_itag=itag)
+            if demuxed['playback_cookie']:
+                playback_cookie = demuxed['playback_cookie']
 
-        if demuxed['redirect_url']:
-            redirect_count += 1
-            if redirect_count > MAX_REDIRECTS:
-                raise SabrError('Too many SABR redirects')
-            current_url = demuxed['redirect_url']
-            continue
+            if demuxed['redirect_url']:
+                redirect_count += 1
+                if redirect_count > MAX_REDIRECTS:
+                    raise SabrError('Too many SABR redirects')
+                current_url = demuxed['redirect_url']
+                continue
 
-        segments = demuxed['segments']
-        if not segments:
-            if demuxed['sabr_error']:
-                raise SabrError('SABR server returned error frame')
-            if has_init and len(out) > 0:
+            segments = demuxed['segments']
+            if not segments:
+                if demuxed['sabr_error']:
+                    raise SabrError('SABR server returned error frame')
+                if has_init and len(out) > 0:
+                    break
+                empty_count += 1
+                if empty_count >= 3:
+                    raise SabrError('SABR returned no audio segments for itag %d' % itag)
+                continue
+
+            empty_count = 0
+            redirect_count = 0
+            progressed = False
+            for seg in segments:
+                chunk = b''
+                if seg['is_init']:
+                    if not has_init:
+                        chunk = seg['data']
+                        has_init = True
+                        progressed = True
+                else:
+                    if seg['seq'] > last_seq:
+                        chunk = seg['data']
+                        last_seq = seg['seq']
+                        progressed = True
+                    end_ms = seg['start_ms'] + seg['dur_ms']
+                    if end_ms > target_ms:
+                        target_ms = end_ms
+                if chunk:
+                    if len(out) + len(chunk) > max_bytes:
+                        raise SabrError('SABR stream exceeded size cap')
+                    out.extend(chunk)
+                    if on_chunk is not None:
+                        on_chunk(chunk)
+
+            if duration_ms > 0 and target_ms >= duration_ms - 250 and has_init:
                 break
-            empty_count += 1
-            if empty_count >= 3:
-                raise SabrError('SABR returned no audio segments for itag %d' % itag)
-            continue
-
-        empty_count = 0
-        redirect_count = 0
-        progressed = False
-        for seg in segments:
-            if seg['is_init']:
-                if not has_init:
-                    out.extend(seg['data'])
-                    has_init = True
-                    progressed = True
-            else:
-                if seg['seq'] > last_seq:
-                    out.extend(seg['data'])
-                    last_seq = seg['seq']
-                    progressed = True
-                end_ms = seg['start_ms'] + seg['dur_ms']
-                if end_ms > target_ms:
-                    target_ms = end_ms
-            if len(out) > max_bytes:
-                raise SabrError('SABR stream exceeded size cap')
-
-        if duration_ms > 0 and target_ms >= duration_ms - 250 and has_init:
-            break
-        if not progressed and has_init and target_ms > 0:
-            break
+            if not progressed and has_init and target_ms > 0:
+                break
+    finally:
+        if owned_poster is not None:
+            owned_poster.close()
 
     if not has_init or not out:
         raise SabrError('SABR returned no playable audio data')

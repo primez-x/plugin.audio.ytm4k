@@ -390,6 +390,64 @@ class PluginTest(unittest.TestCase):
         plug_in.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
         self.assertEqual([li.label for _u, li, _f in xp_in.entries], ['Instant Crush', 'Local Fav'])
 
+    def test_audio_only_emits_direct_playable_items_while_video_mode_uses_play_queue(self):
+        plug_audio, xp_audio, _ = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
+        plug_audio.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual(len(xp_audio.entries), 1)
+        url_a, li_a, is_folder_a = xp_audio.entries[0]
+        self.assertFalse(is_folder_a)
+        self.assertTrue(url_a.startswith('plugin://plugin.audio.ytm4k/play?'))
+        self.assertEqual(li_a.props.get('IsPlayable'), 'true')
+
+        plug_vid, xp_vid, _ = self._make_plugin(settings={'playback_mode': 'video_when_available'}, signed_in=True)
+        plug_vid.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        url_v, li_v, is_folder_v = xp_vid.entries[0]
+        self.assertFalse(is_folder_v)
+        self.assertTrue(url_v.startswith('plugin://plugin.audio.ytm4k/play_queue?'))
+        self.assertNotEqual(li_v.props.get('IsPlayable'), 'true')
+
+    def test_play_tracks_fast_aborts_superseded_loop_and_unshuffles(self):
+        import kodi_bridge
+        addon, xbmc, xbmcgui, _xp, _vfs = _install_kodi_stubs(self._tmp.name)
+        home = xbmcgui.Window(10000)
+        unshuffled = []
+        added_urls = []
+        played = []
+
+        class _CheckingPlayList(object):
+            def __init__(self, pid):
+                self.pid = pid
+
+            def clear(self):
+                added_urls.clear()
+
+            def unshuffle(self):
+                unshuffled.append(self.pid)
+
+            def add(self, url, li, index=-1):
+                added_urls.append(url)
+                if len(added_urls) == 2:
+                    # Simulate a newer click superseding this build loop.
+                    home.setProperty('YTM4K.PlayGen', 'newer-token')
+
+        class _RecPlayer(object):
+            def play(self, item, startpos=0):
+                played.append(startpos)
+
+        xbmc.PlayList = _CheckingPlayList
+        xbmc.Player = _RecPlayer
+        xbmcgui.Window = lambda _wid=10000: home
+
+        tracks = [
+            {'video_id': 'vid0000000%d' % i, 'title': 'Song %d' % i, 'artist': 'Artist'}
+            for i in range(5)
+        ]
+        ok = kodi_bridge.play_tracks_fast(xbmc, xbmcgui, tracks, start_index=1, playback_mode='audio_only')
+        self.assertFalse(ok)
+        self.assertEqual(unshuffled, [0])
+        self.assertEqual(len(added_urls), 2)
+        self.assertEqual(played, [])
+
 
 if __name__ == '__main__':
     unittest.main()

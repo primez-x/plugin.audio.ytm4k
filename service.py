@@ -121,6 +121,7 @@ class YTMService(object):
         self._stop_event = threading.Event()
         self._restart_needed = threading.Event()
         self._net_snapshot = None
+        self._audio_snap = None
 
         # Per-track runtime state
         self._loaded_stream = ''
@@ -165,6 +166,33 @@ class YTMService(object):
             self._setting_bool('lounge_enabled', True),
             self._setting_bool('dial_enabled', True),
         )
+
+    def _audio_snapshot(self):
+        return (
+            self._setting('audio_codec', 'opus'),
+            self._setting('language', 'en'),
+            self._setting('region', 'US'),
+            bool(self.oauth.is_signed_in()),
+        )
+
+    def handle_settings_changed(self):
+        """Apply Kodi settings updates without wiping proxy cache on display-only changes."""
+        self._migrate_gui_secret()
+        audio_snap = self._audio_snapshot()
+        if self.proxy is not None and audio_snap != self._audio_snap:
+            self.proxy.invalidate()
+        self._audio_snap = audio_snap
+        if self.oauth.is_signed_in() and self.js_solver is not None:
+            self.js_solver.warm_async()
+        room = self.ctrl.room_name()
+        if self.http_server is not None:
+            self.http_server.room_name = room
+        if self.peer_discovery is not None:
+            self.peer_discovery.room_name = room
+        for recv in self.lounge_receivers.values():
+            recv.screen_name = room
+        if self._network_snapshot() != self._net_snapshot:
+            self._restart_needed.set()
 
     def _resolve_audio(self, video_id):
         codec = self._setting('audio_codec', 'opus')
@@ -259,6 +287,7 @@ class YTMService(object):
                     self._log('Background account verification failed: %s' % exc, self.xbmc.LOGWARNING)
             self._spawn(_verify_worker, 'ytm4k-auth-verify')
         self._net_snapshot = self._network_snapshot()
+        self._audio_snap = self._audio_snapshot()
 
         if self.oauth.is_signed_in():
             self.js_solver.warm_async()
@@ -648,20 +677,7 @@ class YTMService(object):
                 service_self.handle_notification(sender, method, data)
 
             def onSettingsChanged(self):
-                service_self._migrate_gui_secret()
-                if service_self.proxy is not None:
-                    service_self.proxy.invalidate()
-                if service_self.oauth.is_signed_in() and service_self.js_solver is not None:
-                    service_self.js_solver.warm_async()
-                room = service_self.ctrl.room_name()
-                if service_self.http_server is not None:
-                    service_self.http_server.room_name = room
-                if service_self.peer_discovery is not None:
-                    service_self.peer_discovery.room_name = room
-                for recv in service_self.lounge_receivers.values():
-                    recv.screen_name = room
-                if service_self._network_snapshot() != service_self._net_snapshot:
-                    service_self._restart_needed.set()
+                service_self.handle_settings_changed()
 
         monitor = Monitor()
         player = self.xbmc.Player()

@@ -393,6 +393,48 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(len(reported), 1)
         self.assertFalse(reported[0]['playing'])
 
+    def test_settings_change_only_invalidates_proxy_when_audio_settings_change(self):
+        settings = {
+            'webcast_enabled': False,
+            'lan_discovery': False,
+            'lounge_enabled': False,
+            'dial_enabled': False,
+            'audio_codec': 'opus',
+            'language': 'en',
+            'region': 'US',
+        }
+        addon, xbmc, xbmcgui, _xp, xbmcvfs = _install_kodi_stubs(self._tmp.name, settings)
+        sys.modules.pop('service', None)
+        service_mod = importlib.import_module('service')
+
+        home = xbmcgui.Window(10000)
+        svc = service_mod.YTMService(
+            addon=addon,
+            xbmc_mod=xbmc,
+            xbmcgui_mod=xbmcgui,
+            xbmcvfs_mod=xbmcvfs,
+            oauth=_FakeOAuth(signed_in=False),
+            client=_FakeClient(),
+            home_win=home,
+            sync_workers=True,
+        )
+        svc.start_subsystems()
+        invalidations = []
+        orig_inv = svc.proxy.invalidate
+        svc.proxy.invalidate = lambda video_id=None: (invalidations.append(video_id), orig_inv(video_id))
+        try:
+            # Updating a display-only status row must NOT wipe proxy cache.
+            addon.setSetting('auth_quality', 'Premium: Opus 256 kbps (itag 774)')
+            svc.handle_settings_changed()
+            self.assertEqual(invalidations, [])
+
+            # Changing audio_codec MUST invalidate proxy cache.
+            addon.setSetting('audio_codec', 'aac')
+            svc.handle_settings_changed()
+            self.assertEqual(len(invalidations), 1)
+        finally:
+            svc.stop_subsystems()
+
 
 if __name__ == '__main__':
     unittest.main()

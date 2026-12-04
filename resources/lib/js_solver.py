@@ -24,13 +24,18 @@ import urllib.request
 
 
 TV_PAGE_URL = 'https://www.youtube.com/tv'
-TV_USER_AGENT = 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version'
+TV_USER_AGENT = (
+    'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 '
+    '(KHTML, like Gecko) Version/5.0 TV Safari/538.1'
+)
+DEFAULT_TV_CLIENT_VERSION = '7.20261202.16.00'
 PLAYER_META_TTL = 6 * 3600
 HTTP_TIMEOUT = 20
 PREPROCESS_TIMEOUT = 90
 SOLVE_TIMEOUT = 10
 
 _JS_URL_RE = re.compile(r'"jsUrl"\s*:\s*"([^"]+)"')
+_CLIENT_VER_RE = re.compile(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"')
 _PLAYER_ID_RE = re.compile(r'/s/player/([A-Za-z0-9_-]+)/')
 _STS_RE = re.compile(r'signatureTimestamp:(\d+)')
 
@@ -100,6 +105,7 @@ class YouTubeJsSolver(object):
         self._proc = None
         self._loaded_player_id = ''
         self._sts = 0
+        self._client_version = ''
         self._closed = False
 
     def _bundled_qjs_path(self):
@@ -153,8 +159,9 @@ class YouTubeJsSolver(object):
         if self.store is not None:
             cached = self.store.get_kv('tv_player_meta')
             if isinstance(cached, dict) and (now - float(cached.get('updated_at') or 0)) < PLAYER_META_TTL:
-                if cached.get('player_id') and cached.get('js_url') and cached.get('sts'):
+                if cached.get('player_id') and cached.get('js_url') and cached.get('sts') and cached.get('client_version'):
                     self._sts = int(cached['sts'])
+                    self._client_version = str(cached['client_version'])
                     return cached
 
         html = self._fetcher(TV_PAGE_URL)
@@ -166,6 +173,8 @@ class YouTubeJsSolver(object):
             js_url = 'https://www.youtube.com' + js_url
         m_id = _PLAYER_ID_RE.search(js_url)
         player_id = m_id.group(1) if m_id else 'latest'
+        m_ver = _CLIENT_VER_RE.search(html)
+        client_version = m_ver.group(1) if m_ver else DEFAULT_TV_CLIENT_VERSION
 
         pre_path = self._preprocessed_path(player_id)
         sts = 0
@@ -184,9 +193,11 @@ class YouTubeJsSolver(object):
             'player_id': player_id,
             'js_url': js_url,
             'sts': sts,
+            'client_version': client_version,
             'updated_at': now,
         }
         self._sts = sts
+        self._client_version = client_version
         if self.store is not None:
             self.store.set_kv('tv_player_meta', meta)
         if not os.path.isfile(pre_path):
@@ -323,6 +334,13 @@ class YouTubeJsSolver(object):
                 return self._sts
             meta = self._discover_tv_player()
             return int(meta.get('sts') or 20788)
+
+    def get_client_version(self):
+        with self._lock:
+            if self._client_version:
+                return self._client_version
+            meta = self._discover_tv_player()
+            return str(meta.get('client_version') or DEFAULT_TV_CLIENT_VERSION)
 
     def warm(self):
         """Ensure TV player script is preprocessed and the QuickJS daemon is warm."""

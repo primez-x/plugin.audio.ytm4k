@@ -9,6 +9,8 @@
 """
 
 import json
+import threading
+import time
 from urllib.parse import urlparse
 
 from models import normalize_track, valid_video_id
@@ -19,6 +21,8 @@ PLAYLIST_MUSIC = 0
 PLAYLIST_VIDEO = 1
 ADDON_ID = 'plugin.audio.ytm4k'
 PENDING_RESOLVE_PROP = 'YTM4K.PendingResolve'
+PLAY_GEN_PROP = 'YTM4K.PlayGen'
+_PLAY_LOCK = threading.Lock()
 
 
 def ytm_track_from_url(url):
@@ -385,7 +389,11 @@ def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=F
 
 
 def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode='audio_only', mode_override=''):
-    """Fast-start playback: clear playlist, add items, start at start_index."""
+    """Fast-start playback: clear playlist, add items, start at start_index.
+
+    Uses a shared Home window generation token so concurrent invocations across
+    Kodi Python interpreters abort stale loops instead of interleaving items.
+    """
     norm_list = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
     if not norm_list:
         return False
@@ -394,18 +402,38 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
     want_video = effective_mode in ('video_when_available', 'always_video')
     pl_id = playlist_id_for_mode(effective_mode)
 
-    # Stop an opposite player type cleanly so PAPlayer does not hijack a VideoPlayer DASH item.
-    active_pid, active_type = get_active_player(xbmc_mod)
-    if active_pid is not None and ((want_video and active_type == 'audio') or (not want_video and active_type == 'video')):
-        execute_transport(xbmc_mod, 'stop')
+    home_win = None
+    gen = ''
+    try:
+        home_win = xbmcgui_mod.Window(10000)
+        gen = '%.6f-%d' % (time.time(), threading.get_ident())
+        home_win.setProperty(PLAY_GEN_PROP, gen)
+    except Exception:
+        home_win = None
 
-    playlist = xbmc_mod.PlayList(pl_id)
-    playlist.clear()
-    for track in norm_list:
-        url = track_plugin_url(track, mode_override=mode_override)
-        li = build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video)
-        playlist.add(url, li)
-    xbmc_mod.Player().play(playlist, startpos=idx)
+    with _PLAY_LOCK:
+        # Stop an opposite player type cleanly so PAPlayer does not hijack a VideoPlayer DASH item.
+        active_pid, active_type = get_active_player(xbmc_mod)
+        if active_pid is not None and ((want_video and active_type == 'audio') or (not want_video and active_type == 'video')):
+            execute_transport(xbmc_mod, 'stop')
+
+        playlist = xbmc_mod.PlayList(pl_id)
+        unshuffle = getattr(playlist, 'unshuffle', None)
+        if callable(unshuffle):
+            try:
+                unshuffle()
+            except Exception:
+                pass
+        playlist.clear()
+        for track in norm_list:
+            if home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen:
+                return False
+            url = track_plugin_url(track, mode_override=mode_override)
+            li = build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video)
+            playlist.add(url, li)
+        if home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen:
+            return False
+        xbmc_mod.Player().play(playlist, startpos=idx)
     return True
 
 

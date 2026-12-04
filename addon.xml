@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.0" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.1" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.0
+        <news>v0.4.1
+- Fix Liked Songs and playlist track switching in Audio-only mode: emit native playable track items so Kodi populates the music queue atomically in C++ without slow Python rebuild loops or multi-click playlist corruption, and guard video/cast queue builds with a shared generation token and unshuffle.
+- Fix TVHTML5 account verification and Settings status: switch from HTTP-400 account_menu to account/accounts_list, probe live 256 kbps Premium stream access during verification, auto-reverify errored sessions on upgrade, and stop display-only status updates from invalidating the audio proxy cache.
+- Fix TVHTML5 256 kbps Premium player requests (Samsung SmartTV YTM origin and live clientVersion) and add HTTP/1.1 keep-alive plus progressive SABR streaming for fast 256 kbps Opus (itag 774) and AAC (itag 141) playback starts.
+
+v0.4.0
 - Add zero-config built-in YouTube TV OAuth sign-in: click Sign in on Kodi, scan one TV QR code, tap Allow on your phone, and the dialog closes automatically with no Google Cloud Console setup required (custom Google Cloud credentials remain optional).
 - Add self-contained 256 kbps YouTube Music Premium audio streaming (Opus itag 774 and AAC itag 141) via a pure-Python TVHTML5 SABR/UMP client and bundled QuickJS-NG + yt-dlp-ejs cached n-parameter solver (~4 ms per track on CoreELEC AM6B), with automatic fallback to standard ad-free audio.
 - Remove dead android_vr 1.65.10 playback fallback, rank 256 kbps itags ahead of 251/140, record live played stream quality (itag/bitrate/tier) in Account status and Home properties, and document the 7-day GCP Testing refresh-token expiry warning.

@@ -131,12 +131,16 @@ def _validated(info):
             raise ProxyError('resolver gave no usable SABR URL')
         if not info.get('ustreamer_config'):
             raise ProxyError('resolver gave no SABR ustreamer config')
+        content_length = info.get('content_length') or 0
+        if isinstance(content_length, bool) or not isinstance(content_length, int) or content_length < 0:
+            content_length = 0
         out.update({
             'url': sabr_url,
             'sabr_url': sabr_url,
             'ustreamer_config': info.get('ustreamer_config'),
             'last_modified': info.get('last_modified') or 0,
             'xtags': info.get('xtags') or '',
+            'content_length': content_length,
             'client_version': info.get('client_version') or '',
             'hl': info.get('hl') or 'en',
             'gl': info.get('gl') or 'US',
@@ -170,6 +174,12 @@ class _Track(object):
         self.ready.set()
         self.cancel = threading.Event()
         self.worker = None
+        self.sabr_cond = threading.Condition()
+        self.sabr_buf = None
+        self.sabr_started = False
+        self.sabr_done = False
+        self.sabr_error = None
+        self.sabr_worker = None
 
 
 class AudioProxyManager(object):
@@ -212,6 +222,8 @@ class AudioProxyManager(object):
         """Stop the prebuffer downloads of tracks that left the cache."""
         for track in tracks:
             track.cancel.set()
+            with track.sabr_cond:
+                track.sabr_cond.notify_all()
         with self._lock:
             responses = [response for response, owner in self._responses.items()
                          if owner is not None and owner.cancel.is_set()]
@@ -247,12 +259,16 @@ class AudioProxyManager(object):
             responses = list(self._responses)
         for track in tracks:
             track.cancel.set()
+            with track.sabr_cond:
+                track.sabr_cond.notify_all()
         for response in responses:
             self._release(response)
         deadline = time.monotonic() + timeout
         for track in tracks:
             if track.worker is not None:
                 track.worker.join(max(0.0, deadline - time.monotonic()))
+            if track.sabr_worker is not None:
+                track.sabr_worker.join(max(0.0, deadline - time.monotonic()))
 
     # Upstream
 
@@ -285,6 +301,111 @@ class AudioProxyManager(object):
                 self._notify_resolved(track.video_id, fresh)
             return fresh
 
+    def _fallback_from_sabr(self, track, exc):
+        if self._fallback_resolver is None:
+            raise ProxyError('SABR failed: %s' % exc) from exc
+        fallback_raw = self._fallback_resolver(track.video_id)
+        fallback = _validated(fallback_raw)
+        with self._lock:
+            track.info, track.resolved_at = fallback, self._clock()
+            track.size, track.head = None, None
+        self._notify_resolved(track.video_id, fallback)
+        return False
+
+    def _run_sabr_producer(self, track, info):
+        def _on_chunk(chunk):
+            if not chunk:
+                return
+            with track.sabr_cond:
+                track.sabr_buf.extend(chunk)
+                track.sabr_cond.notify_all()
+
+        try:
+            try:
+                audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel, on_chunk=_on_chunk)
+            except TypeError:
+                audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel)
+                if audio_bytes:
+                    with track.sabr_cond:
+                        if not track.sabr_buf:
+                            track.sabr_buf.extend(audio_bytes)
+                            track.sabr_cond.notify_all()
+        except Exception as exc:
+            with track.sabr_cond:
+                track.sabr_error = exc
+                track.sabr_done = True
+                track.sabr_cond.notify_all()
+            return
+
+        with track.sabr_cond:
+            final_bytes = bytes(track.sabr_buf) if track.sabr_buf else bytes(audio_bytes or b'')
+            if not track.sabr_buf and final_bytes:
+                track.sabr_buf.extend(final_bytes)
+            track.sabr_done = True
+            track.sabr_cond.notify_all()
+        if not track.cancel.is_set() and not self._closed.is_set() and final_bytes:
+            with self._lock:
+                track.head = final_bytes
+                track.size = len(final_bytes)
+            self._notify_resolved(track.video_id, info)
+
+    def _ensure_sabr_ready(self, track):
+        """Prepare a SABR track; stream progressively when content_length is known."""
+        with self._lock:
+            if track.head is not None and track.size is not None and len(track.head) == track.size:
+                return 'cached'
+        info = self._resolve(track)
+        if info['transport'] != 'sabr':
+            return 'direct'
+
+        content_length = int(info.get('content_length') or 0)
+        if content_length <= 0:
+            loaded = self._ensure_sabr_loaded(track)
+            return 'cached' if loaded else 'direct'
+
+        with track.sabr_cond:
+            if not track.sabr_started:
+                track.sabr_started = True
+                track.sabr_buf = bytearray()
+                track.sabr_done = False
+                track.sabr_error = None
+                worker = threading.Thread(
+                    target=self._run_sabr_producer,
+                    args=(track, info),
+                    name='ytm4k-sabr-%s' % track.video_id,
+                    daemon=True,
+                )
+                track.sabr_worker = worker
+                worker.start()
+
+            while (
+                len(track.sabr_buf) == 0
+                and not track.sabr_done
+                and not track.cancel.is_set()
+                and not self._closed.is_set()
+            ):
+                track.sabr_cond.wait(timeout=0.5)
+
+            has_bytes = len(track.sabr_buf) > 0
+            err = track.sabr_error
+            done = track.sabr_done
+            stopped = track.cancel.is_set() or self._closed.is_set()
+            if not has_bytes and done:
+                track.sabr_started = False
+
+        if stopped:
+            raise ProxyError('download stopped')
+        if not has_bytes:
+            self._fallback_from_sabr(track, err or sabr.SabrError('SABR returned no data'))
+            return 'direct'
+
+        with self._lock:
+            if track.head is not None and track.size is not None and len(track.head) == track.size:
+                return 'cached'
+            if track.size is None:
+                track.size = content_length
+        return 'streaming'
+
     def _ensure_sabr_loaded(self, track):
         """Fetch complete SABR audio bytes into track.head/track.size; fall back on error."""
         with self._lock:
@@ -300,15 +421,7 @@ class AudioProxyManager(object):
             try:
                 audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel)
             except Exception as exc:
-                if self._fallback_resolver is None:
-                    raise ProxyError('SABR failed: %s' % exc) from exc
-                fallback_raw = self._fallback_resolver(track.video_id)
-                fallback = _validated(fallback_raw)
-                with self._lock:
-                    track.info, track.resolved_at = fallback, self._clock()
-                    track.size, track.head = None, None
-                self._notify_resolved(track.video_id, fallback)
-                return False
+                return self._fallback_from_sabr(track, exc)
             with self._lock:
                 if track.cancel.is_set() or self._closed.is_set():
                     raise ProxyError('download stopped')
@@ -431,7 +544,7 @@ class AudioProxyManager(object):
         try:
             info = self._resolve(track)
             if info['transport'] == 'sabr':
-                if self._ensure_sabr_loaded(track):
+                if self._ensure_sabr_ready(track) in ('cached', 'streaming'):
                     return
             response, total = self._open(track, 0, self.prebuffer_bytes - 1, owner=track)
             wanted = min(total, self.prebuffer_bytes)
@@ -501,6 +614,9 @@ class AudioProxyManager(object):
         if handler.command == 'HEAD':
             return
         try:
+            if response == 'sabr_stream':
+                self._copy_sabr_stream(handler, track, start, end)
+                return
             if response is None:
                 handler.wfile.write(head[start:min(end + 1, len(head))])
                 start = len(head)
@@ -508,18 +624,45 @@ class AudioProxyManager(object):
         except ProxyError:
             handler.close_connection = True  # The headers are out: end the body short.
 
+    def _copy_sabr_stream(self, handler, track, start, end):
+        """Stream bytes progressively from track.sabr_buf as SABR chunks arrive."""
+        offset = start
+        while offset <= end:
+            with track.sabr_cond:
+                while (
+                    offset >= len(track.sabr_buf)
+                    and not track.sabr_done
+                    and not track.cancel.is_set()
+                    and not self._closed.is_set()
+                ):
+                    track.sabr_cond.wait(timeout=0.5)
+                if self._closed.is_set() or track.cancel.is_set():
+                    raise ProxyError('download stopped')
+                avail = len(track.sabr_buf)
+                if offset < avail:
+                    stop = min(avail, end + 1)
+                    chunk = bytes(track.sabr_buf[offset:stop])
+                else:
+                    chunk = b''
+            if not chunk:
+                raise ProxyError('SABR stream ended at byte %d' % offset)
+            handler.wfile.write(chunk)
+            offset += len(chunk)
+
     def _plan(self, method, track, spec):
         """Return (416, size), or (start, end, size, head, response) for the answer.
 
-        response is the open upstream answer at start, or None when the
-        head bytes cover start (or for HEAD).
+        response is the open upstream answer at start, 'sabr_stream' for an
+        in-flight progressive SABR buffer, or None when the head bytes cover
+        start (or for HEAD).
         """
         with self._lock:
             size, head, info = track.size, track.head, track.info
+        sabr_state = ''
         if info is None or info.get('transport') == 'sabr':
             resolved = self._resolve(track)
             if resolved.get('transport') == 'sabr':
-                self._ensure_sabr_loaded(track)
+                sabr_state = self._ensure_sabr_ready(track)
                 with self._lock:
                     size, head = track.size, track.head
         if size is None and (method == 'HEAD' or (spec and spec[0] is None)):
@@ -533,6 +676,8 @@ class AudioProxyManager(object):
             start, end = spec or (0, None)
         if method == 'HEAD' or (head and start < len(head)):
             return start, end, size, head, None
+        if sabr_state == 'streaming':
+            return start, end, size, None, 'sabr_stream'
         try:
             response, size = self._open(track, start, end)
         except urllib.error.HTTPError as exc:

@@ -207,7 +207,7 @@ class AccountStatusControllerTests(unittest.TestCase):
             raise AssertionError('unexpected Data API url: %s' % url)
 
         def fake_opener(url, data, headers, timeout):
-            if 'account/account_menu' in url:
+            if 'account/accounts_list' in url:
                 return json.dumps(_tv_menu_response('Matt Music', '@mattmusic', premium_mode='premium')).encode('utf-8')
             raise AssertionError('unexpected InnerTube url: %s' % url)
 
@@ -367,6 +367,73 @@ class AccountStatusControllerTests(unittest.TestCase):
         self.assertEqual(settings.data['oauth_client_id'], '')
         self.assertEqual(settings.data['auth_is_signed_in'], 'false')
         self.assertEqual(settings.data['auth_has_credentials'], 'false')
+
+    def test_verify_builtin_tv_uses_accounts_list_and_premium_probe(self):
+        self.store.save_oauth({
+            'access_token': 'tv-tok',
+            'refresh_token': 'tv-ref',
+            'expires_at': 5000.0,
+        })
+        seen_urls = []
+
+        def fake_opener(url, data, headers, timeout):
+            seen_urls.append(url)
+            if 'account/accounts_list' in url:
+                return json.dumps({
+                    'contents': [{
+                        'accountSectionListRenderer': {
+                            'contents': [{
+                                'accountItemSectionRenderer': {
+                                    'contents': [{
+                                        'accountItemRenderer': {
+                                            'accountName': {'simpleText': 'Matt P'},
+                                            'accountByline': {'simpleText': 'private-email@example.com'},
+                                            'channelHandle': {'simpleText': '@mattp'},
+                                            'isSelected': True,
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }).encode('utf-8')
+            if 'youtubei/v1/player' in url:
+                return json.dumps({
+                    'playabilityStatus': {'status': 'OK'},
+                    'streamingData': {
+                        'adaptiveFormats': [
+                            {'itag': 251, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 165000},
+                            {'itag': 774, 'mimeType': 'audio/webm; codecs="opus"', 'bitrate': 309000},
+                        ],
+                    },
+                }).encode('utf-8')
+            raise AssertionError('unexpected InnerTube url: %s' % url)
+
+        settings = _TrackingSettings({'audio_codec': 'opus', 'playback_mode': 'audio_only'})
+        addon, xbmc, xbmcgui, _xp, _vfs = _install_kodi_stubs(self.tmp.name, settings.data)
+        mgr = oauth.OAuthManager(self.store, allow_builtin=True)
+        client = innertube.YTMClient(language='en', region='US', oauth=mgr, opener=fake_opener)
+        ctrl = ctrl_mod.YTMController(
+            store=self.store,
+            oauth=mgr,
+            client=client,
+            xbmc_mod=xbmc,
+            xbmcgui_mod=xbmcgui,
+            get_setting=settings.get,
+            set_setting=settings.set,
+            home_win=xbmcgui.Window(10000),
+        )
+        summary = ctrl.verify_account(now=1000.0)
+        self.assertTrue(any('account/accounts_list' in u for u in seen_urls))
+        self.assertTrue(any('youtubei/v1/player' in u for u in seen_urls))
+        self.assertEqual(summary['validity'], 'valid')
+        self.assertEqual(summary['account_name'], 'Matt P')
+        self.assertEqual(summary['account_handle'], '@mattp')
+        self.assertEqual(summary['premium'], 'yes')
+        self.assertIn('Premium detected', summary['premium_label'])
+        self.assertIn('256 kbps', summary['quality_label'])
+        self.assertNotIn('private-email@example.com', json.dumps(summary))
+        self.assertNotIn('private-email@example.com', ctrl.format_account_report(summary))
 
 
 class PluginAuthRoutesTests(unittest.TestCase):
