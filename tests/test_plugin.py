@@ -448,6 +448,59 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(len(added_urls), 2)
         self.assertEqual(played, [])
 
+    def test_liked_serves_full_cached_library_above_200_with_zero_network_and_batch_items(self):
+        plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
+        batch_calls = []
+        xp.addDirectoryItems = lambda h, items, totalItems=0: (
+            batch_calls.append(len(items)),
+            xp.entries.extend(items),
+            True,
+        )[-1]
+        cached_tracks = [
+            {'type': 'track', 'video_id': 'vid%08d' % i, 'title': 'Track %d' % i, 'artist': 'Artist', 'album': '', 'duration': 180, 'thumbnail': ''}
+            for i in range(550)
+        ]
+        plug.store.cache_set('lib:liked', {'tracks': cached_tracks, 'complete': True}, ttl=900)
+        plug.client.get_liked_songs = lambda limit=200: (_ for _ in ()).throw(AssertionError('network call should not run on warm cache'))
+
+        plug.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual(len(xp.entries), 550)
+        self.assertEqual(batch_calls, [550])
+
+    def test_liked_stale_cache_returns_immediately_and_triggers_background_sync(self):
+        plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
+        builtins = []
+        plug.xbmc.executebuiltin = lambda cmd: builtins.append(cmd)
+        stale_tracks = [
+            {'type': 'track', 'video_id': 'stl%08d' % i, 'title': 'Stale %d' % i, 'artist': 'Artist', 'album': '', 'duration': 180, 'thumbnail': ''}
+            for i in range(25)
+        ]
+        plug.store.cache_set('lib:liked', {'tracks': stale_tracks, 'complete': True}, ttl=60, now=1.0)
+        plug.client.get_liked_songs = lambda limit=200: (_ for _ in ()).throw(AssertionError('stale cache must not block on network'))
+
+        plug.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual(len(xp.entries), 25)
+        self.assertTrue(any('SyncLibrary' in cmd for cmd in builtins))
+
+    def test_liked_cold_cache_fetches_fast_first_page_and_triggers_full_background_sync(self):
+        plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
+        builtins = []
+        requested_limits = []
+        plug.xbmc.executebuiltin = lambda cmd: builtins.append(cmd)
+
+        def fake_liked(limit=200):
+            requested_limits.append(limit)
+            return [
+                {'video_id': 'cld%08d' % i, 'title': 'Cold %d' % i, 'artist': 'Artist', 'duration': 180}
+                for i in range(min(limit, 200))
+            ]
+
+        plug.client.get_liked_songs = fake_liked
+        plug.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
+        self.assertEqual(requested_limits, [200])
+        self.assertEqual(len(xp.entries), 200)
+        self.assertTrue(any('SyncLibrary' in cmd for cmd in builtins))
+
 
 if __name__ == '__main__':
     unittest.main()

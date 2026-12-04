@@ -19,6 +19,7 @@
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import json
 import re
 import time
@@ -206,9 +207,18 @@ class InnertubeError(Exception):
 
 
 def _default_opener(url, data, headers, timeout):
-    request = urllib.request.Request(url, data=data, headers=headers, method='POST')
+    req_headers = dict(headers)
+    req_headers.setdefault('Accept-Encoding', 'gzip')
+    ua = req_headers.get('User-Agent') or ''
+    if ua == TV_USER_AGENT:
+        # Google Front End compresses TVHTML5 browse JSON (3.8 MB -> ~100 KB) when UA advertises gzip.
+        req_headers['User-Agent'] = ua + ' (gzip)'
+    request = urllib.request.Request(url, data=data, headers=req_headers, method='POST')
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+        raw = response.read()
+        if (response.headers.get('Content-Encoding') or '').lower() == 'gzip':
+            return gzip.decompress(raw)
+        return raw
 
 
 # --- Untrusted JSON helpers ---

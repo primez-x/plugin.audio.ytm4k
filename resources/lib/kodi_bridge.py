@@ -321,8 +321,14 @@ def playlist_id_for_mode(playback_mode):
     return PLAYLIST_VIDEO if playback_mode in ('video_when_available', 'always_video') else PLAYLIST_MUSIC
 
 
+def _fast_track(track):
+    if isinstance(track, dict) and track.get('type') == 'track' and track.get('video_id'):
+        return track
+    return normalize_track(track)
+
+
 def track_plugin_url(track, mode_override=''):
-    norm = normalize_track(track)
+    norm = _fast_track(track)
     if norm is None:
         return ''
     return routes.build_url(
@@ -340,7 +346,7 @@ def track_plugin_url(track, mode_override=''):
 
 def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=False):
     """Build a Kodi ListItem with consistent art and Music or MusicVideo tags."""
-    norm = normalize_track(track) or {}
+    norm = _fast_track(track) or {}
     label = norm.get('title') or 'Unknown Track'
     li = xbmcgui_mod.ListItem(label=label, label2=norm.get('artist') or '', path=url)
     art = {}

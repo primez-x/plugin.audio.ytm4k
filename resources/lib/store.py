@@ -185,6 +185,11 @@ class Store(object):
     # --- Metadata Cache ---
 
     def cache_get(self, key, now=None):
+        val, is_fresh = self.cache_get_stale(key, now=now)
+        return val if is_fresh else None
+
+    def cache_get_stale(self, key, now=None):
+        """Return (value, is_fresh) for a cached key, keeping expired values for stale-while-revalidate."""
         ts = time.time() if now is None else now
         with self._connect() as conn:
             row = conn.execute(
@@ -192,13 +197,13 @@ class Store(object):
                 (key,),
             ).fetchone()
         if row is None:
-            return None
-        if row['ttl'] > 0 and (ts - row['updated_at']) > row['ttl']:
-            return None
+            return None, False
         try:
-            return json.loads(row['value_json'])
+            value = json.loads(row['value_json'])
         except ValueError:
-            return None
+            return None, False
+        is_fresh = (row['ttl'] <= 0) or ((ts - row['updated_at']) <= row['ttl'])
+        return value, is_fresh
 
     def cache_set(self, key, value, ttl=900, now=None):
         ts = time.time() if now is None else now
@@ -221,7 +226,10 @@ class Store(object):
     def cache_prune(self, now=None):
         ts = time.time() if now is None else now
         with self._connect() as conn:
-            conn.execute('DELETE FROM cache WHERE ttl > 0 AND (? - updated_at) > ttl', (ts,))
+            conn.execute(
+                "DELETE FROM cache WHERE ttl > 0 AND (? - updated_at) > ttl AND key NOT LIKE 'lib:%'",
+                (ts,),
+            )
 
     # --- Local Listen History & Listen Again ---
 

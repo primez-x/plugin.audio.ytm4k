@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.1" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.2" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -17,7 +17,12 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.1
+        <news>v0.4.2
+- Remove the 200-song cap on Liked Songs (sync up to 5,000 tracks) and raise cloud playlist and library collection limits (2,000 tracks per playlist, 500 playlists, albums, and artists).
+- Add background SQLite library sync with stale-while-revalidate reads so Liked Songs, Playlists, Albums, and Artists open immediately from local cache instead of blocking on YouTube pagination.
+- Add gzip compression on InnerTube responses (3.85 MB down to ~101 KB per Liked Songs page) and optimize track directory rendering with hoisted strings, single-pass compact JSON, and batched xbmcplugin.addDirectoryItems().
+
+v0.4.1
 - Fix Liked Songs and playlist track switching in Audio-only mode: emit native playable track items so Kodi populates the music queue atomically in C++ without slow Python rebuild loops or multi-click playlist corruption, and guard video/cast queue builds with a shared generation token and unshuffle.
 - Fix TVHTML5 account verification and Settings status: switch from HTTP-400 account_menu to account/accounts_list, probe live 256 kbps Premium stream access during verification, auto-reverify errored sessions on upgrade, and stop display-only status updates from invalidating the audio proxy cache.
 - Fix TVHTML5 256 kbps Premium player requests (Samsung SmartTV YTM origin and live clientVersion) and add HTTP/1.1 keep-alive plus progressive SABR streaming for fast 256 kbps Opus (itag 774) and AAC (itag 141) playback starts.

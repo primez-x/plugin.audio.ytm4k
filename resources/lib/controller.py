@@ -22,10 +22,15 @@ from models import (
 
 
 HOME_TTL = 900
+LIBRARY_TTL = 900
 CHARTS_TTL = 6 * 3600
 CATALOG_TTL = 3600
 AUTH_VERIFY_TTL = 6 * 3600
 AUTH_PROFILE_KV_KEY = 'auth_profile'
+LIKED_COLD_LIMIT = 200
+LIKED_FULL_LIMIT = 5000
+LIBRARY_COLLECTION_LIMIT = 500
+PLAYLIST_TRACK_LIMIT = 2000
 
 
 def _fmt_timestamp(ts):
@@ -70,6 +75,7 @@ class YTMController(object):
         self.home_win = home_win
         self._log = log or (lambda msg: None)
         self._lock = threading.RLock()
+        self._lib_sync_lock = threading.Lock()
 
     def playback_mode(self):
         return normalize_playback_mode(self.get_setting('playback_mode', 'audio_only'))
@@ -716,6 +722,121 @@ class YTMController(object):
         self.store.cache_set(key, res, ttl=HOME_TTL)
         return res
 
+    def _merge_with_favorites(self, cloud_tracks, limit):
+        tracks = []
+        seen = set()
+        for item in cloud_tracks or []:
+            vid = item.get('video_id') if isinstance(item, dict) else ''
+            if vid and vid not in seen:
+                seen.add(vid)
+                tracks.append(item)
+                if len(tracks) >= limit:
+                    return tracks
+        for item in self.store.get_favorites(limit=500):
+            vid = item.get('video_id')
+            if vid and vid not in seen:
+                seen.add(vid)
+                tracks.append(item)
+                if len(tracks) >= limit:
+                    return tracks
+        return tracks
+
+    def get_liked_songs_cached(self, limit=LIKED_FULL_LIMIT, now=None):
+        """Return (tracks, needs_refresh) from SQLite immediately, or bootstrap page 1 on cold start."""
+        if not self.oauth.is_signed_in():
+            return self._merge_with_favorites([], limit), False
+
+        entry, is_fresh = self.store.cache_get_stale('lib:liked', now=now)
+        if isinstance(entry, dict) and isinstance(entry.get('tracks'), list):
+            complete = bool(entry.get('complete', True))
+            needs_refresh = (not is_fresh) or (not complete)
+            return self._merge_with_favorites(entry['tracks'], limit), needs_refresh
+
+        cloud = []
+        complete = False
+        try:
+            raw = self.client.get_liked_songs(limit=LIKED_COLD_LIMIT) or []
+            cloud = [t for t in (normalize_track(x) for x in raw) if t is not None]
+            complete = len(raw) < LIKED_COLD_LIMIT
+            self.store.cache_set(
+                'lib:liked',
+                {'tracks': cloud, 'complete': complete},
+                ttl=LIBRARY_TTL if complete else 60,
+                now=now,
+            )
+        except Exception as exc:
+            self._log('Library liked songs failed: %s' % exc)
+        return self._merge_with_favorites(cloud, limit), (not complete)
+
+    def _get_library_collection_cached(self, key, fetch_fn, limit=LIBRARY_COLLECTION_LIMIT, now=None):
+        if not self.oauth.is_signed_in():
+            return [], False
+        entry, is_fresh = self.store.cache_get_stale(key, now=now)
+        if isinstance(entry, list):
+            return entry[:limit], (not is_fresh)
+        items = []
+        try:
+            items = list(fetch_fn(limit=limit) or [])
+            self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=now)
+        except Exception as exc:
+            self._log('Library %s failed: %s' % (key, exc))
+        return items[:limit], False
+
+    def get_library_playlists_cached(self, limit=LIBRARY_COLLECTION_LIMIT, now=None):
+        cloud, needs_refresh = self._get_library_collection_cached(
+            'lib:playlists', self.client.get_library_playlists, limit=limit, now=now,
+        )
+        return list(cloud) + list(self.store.list_local_playlists()), needs_refresh
+
+    def get_library_albums_cached(self, limit=LIBRARY_COLLECTION_LIMIT, now=None):
+        return self._get_library_collection_cached(
+            'lib:albums', self.client.get_library_albums, limit=limit, now=now,
+        )
+
+    def get_library_artists_cached(self, limit=LIBRARY_COLLECTION_LIMIT, now=None):
+        return self._get_library_collection_cached(
+            'lib:artists', self.client.get_library_artists, limit=limit, now=now,
+        )
+
+    def sync_library(self, force=False, now=None):
+        """Sync full signed-in Liked Songs and cloud collections into SQLite cache."""
+        if not self.oauth.is_signed_in():
+            return {}
+        if not self._lib_sync_lock.acquire(blocking=False):
+            return {}
+        counts = {}
+        try:
+            entry, is_fresh = self.store.cache_get_stale('lib:liked', now=now)
+            need_liked = force or (not is_fresh) or (not isinstance(entry, dict)) or (not entry.get('complete'))
+            if need_liked and callable(getattr(self.client, 'get_liked_songs', None)):
+                try:
+                    raw = self.client.get_liked_songs(limit=LIKED_FULL_LIMIT) or []
+                    norm = [t for t in (normalize_track(x) for x in raw) if t is not None]
+                    self.store.cache_set('lib:liked', {'tracks': norm, 'complete': True}, ttl=LIBRARY_TTL, now=now)
+                    counts['liked'] = len(norm)
+                except Exception as exc:
+                    self._log('Background liked songs sync failed: %s' % exc)
+
+            for key, attr in (
+                ('lib:playlists', 'get_library_playlists'),
+                ('lib:albums', 'get_library_albums'),
+                ('lib:artists', 'get_library_artists'),
+            ):
+                fn = getattr(self.client, attr, None)
+                if not callable(fn):
+                    continue
+                cur, cur_fresh = self.store.cache_get_stale(key, now=now)
+                if force or (not cur_fresh) or (not isinstance(cur, list)):
+                    try:
+                        items = list(fn(limit=LIBRARY_COLLECTION_LIMIT) or [])
+                        self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=now)
+                        counts[key] = len(items)
+                    except Exception as exc:
+                        self._log('Background %s sync failed: %s' % (key, exc))
+        finally:
+            self._lib_sync_lock.release()
+        return counts
+
     def get_library(self):
         out = {
             'signed_in': self.oauth.is_signed_in(),
@@ -727,23 +848,14 @@ class YTMController(object):
             'history': self.store.get_history(limit=100),
         }
         if self.oauth.is_signed_in():
-            try:
-                out['liked_songs'] = self.client.get_liked_songs(limit=100)
-            except Exception as exc:
-                self._log('Library liked songs failed: %s' % exc)
-            try:
-                cloud_pls = self.client.get_library_playlists(limit=50)
-                out['playlists'] = cloud_pls + out['playlists']
-            except Exception as exc:
-                self._log('Library playlists failed: %s' % exc)
-            try:
-                out['albums'] = self.client.get_library_albums(limit=50)
-            except Exception as exc:
-                self._log('Library albums failed: %s' % exc)
-            try:
-                out['artists'] = self.client.get_library_artists(limit=50)
-            except Exception as exc:
-                self._log('Library artists failed: %s' % exc)
+            liked, _ = self.get_liked_songs_cached(limit=LIKED_FULL_LIMIT)
+            out['liked_songs'] = liked
+            pls, _ = self.get_library_playlists_cached(limit=LIBRARY_COLLECTION_LIMIT)
+            out['playlists'] = pls
+            albums, _ = self.get_library_albums_cached(limit=LIBRARY_COLLECTION_LIMIT)
+            out['albums'] = albums
+            artists, _ = self.get_library_artists_cached(limit=LIBRARY_COLLECTION_LIMIT)
+            out['artists'] = artists
         return out
 
     def get_playlist(self, playlist_id):
@@ -758,7 +870,7 @@ class YTMController(object):
         cached = self.store.cache_get(key)
         if cached is not None:
             return cached
-        data = self.client.get_playlist(pid, limit=200)
+        data = self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT)
         if data and data.get('tracks'):
             self.store.cache_set(key, data, ttl=HOME_TTL)
         return data
@@ -1081,6 +1193,7 @@ class YTMController(object):
         self.store.clear_oauth()
         self.store.delete_kv(AUTH_PROFILE_KV_KEY)
         self.store.cache_delete('home:')
+        self.store.cache_delete('lib:')
         self.set_setting('oauth_client_id', '')
         self.set_setting('oauth_client_secret', '')
         if hasattr(self.oauth, '_client_id'):
@@ -1112,6 +1225,7 @@ class YTMController(object):
         self.oauth.sign_out()
         self.store.delete_kv(AUTH_PROFILE_KV_KEY)
         self.store.cache_delete('home:')
+        self.store.cache_delete('lib:')
         self.sync_auth_settings()
         return {'ok': True, 'signed_in': False}
 

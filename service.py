@@ -175,15 +175,33 @@ class YTMService(object):
             bool(self.oauth.is_signed_in()),
         )
 
+    def _sync_library_async(self, force=False):
+        if not self.oauth.is_signed_in():
+            return
+
+        def _worker():
+            try:
+                counts = self.ctrl.sync_library(force=force)
+                if counts:
+                    self._log('Synced cloud library: %s' % counts)
+            except Exception as exc:
+                self._log('Background library sync failed: %s' % exc, self.xbmc.LOGWARNING)
+
+        self._spawn(_worker, 'ytm4k-lib-sync')
+
     def handle_settings_changed(self):
         """Apply Kodi settings updates without wiping proxy cache on display-only changes."""
+        prev_signed_in = bool(self._audio_snap[3]) if self._audio_snap else False
         self._migrate_gui_secret()
         audio_snap = self._audio_snapshot()
         if self.proxy is not None and audio_snap != self._audio_snap:
             self.proxy.invalidate()
         self._audio_snap = audio_snap
-        if self.oauth.is_signed_in() and self.js_solver is not None:
+        now_signed_in = bool(audio_snap[3])
+        if now_signed_in and self.js_solver is not None:
             self.js_solver.warm_async()
+        if now_signed_in and not prev_signed_in:
+            self._sync_library_async(force=True)
         room = self.ctrl.room_name()
         if self.http_server is not None:
             self.http_server.room_name = room
@@ -274,6 +292,8 @@ class YTMService(object):
                     self.http_server.notify_status_change()
             except Exception as exc:
                 self._log('ToggleMode failed: %s' % exc, self.xbmc.LOGWARNING)
+        elif name == 'SyncLibrary':
+            self._sync_library_async(force=True)
 
     def start_subsystems(self):
         self.store.cache_prune()
@@ -291,6 +311,7 @@ class YTMService(object):
 
         if self.oauth.is_signed_in():
             self.js_solver.warm_async()
+            self._sync_library_async(force=False)
 
         if self.proxy is None:
             self.proxy = audio_proxy.AudioProxyManager(

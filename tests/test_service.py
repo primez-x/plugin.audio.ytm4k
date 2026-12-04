@@ -435,6 +435,68 @@ class ServiceTest(unittest.TestCase):
         finally:
             svc.stop_subsystems()
 
+    def test_service_syncs_full_library_on_boot_and_notification_and_clears_on_signout(self):
+        settings = {
+            'webcast_enabled': False,
+            'lan_discovery': False,
+            'lounge_enabled': False,
+            'dial_enabled': False,
+        }
+        addon, xbmc, xbmcgui, _xp, xbmcvfs = _install_kodi_stubs(self._tmp.name, settings)
+        sys.modules.pop('service', None)
+        service_mod = importlib.import_module('service')
+
+        seen_limits = []
+        all_liked = [
+            {'video_id': 'lib%08d' % i, 'title': 'Liked %d' % i, 'artist': 'Artist', 'duration': 180}
+            for i in range(350)
+        ]
+
+        class _LibraryClient(_FakeClient):
+            def get_liked_songs(self, limit=100):
+                seen_limits.append(limit)
+                return all_liked[:limit]
+
+            def get_library_playlists(self, limit=50):
+                return [{'id': 'PL1', 'title': 'Cloud Mix'}]
+
+            def get_library_albums(self, limit=50):
+                return [{'id': 'MPRE1', 'title': 'Cloud Album'}]
+
+            def get_library_artists(self, limit=50):
+                return [{'id': 'UC1', 'title': 'Cloud Artist'}]
+
+        home = xbmcgui.Window(10000)
+        svc = service_mod.YTMService(
+            addon=addon,
+            xbmc_mod=xbmc,
+            xbmcgui_mod=xbmcgui,
+            xbmcvfs_mod=xbmcvfs,
+            oauth=_FakeOAuth(signed_in=True),
+            client=_LibraryClient(),
+            home_win=home,
+            sync_workers=True,
+        )
+        svc.start_subsystems()
+        try:
+            self.assertTrue(seen_limits and seen_limits[0] >= 5000)
+            cached, is_fresh = svc.store.cache_get_stale('lib:liked')
+            self.assertTrue(is_fresh)
+            self.assertTrue(cached.get('complete'))
+            self.assertEqual(len(cached.get('tracks') or []), 350)
+
+            # SyncLibrary notification forces a fresh full sync.
+            before_count = len(seen_limits)
+            svc.handle_notification('plugin.audio.ytm4k', 'Other.SyncLibrary', '{}')
+            self.assertGreater(len(seen_limits), before_count)
+
+            # Sign-out wipes cached library entries.
+            svc.ctrl.sign_out_oauth()
+            cleared, _ = svc.store.cache_get_stale('lib:liked')
+            self.assertIsNone(cleared)
+        finally:
+            svc.stop_subsystems()
+
 
 if __name__ == '__main__':
     unittest.main()

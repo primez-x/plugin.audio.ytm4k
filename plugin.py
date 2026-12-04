@@ -321,12 +321,22 @@ class YTMPlugin(object):
         li.setProperty('IsPlayable', 'false')
         self.xbmcplugin.addDirectoryItem(handle, url, li, isFolder=False)
 
+    def _trigger_library_sync(self):
+        self.xbmc.executebuiltin('NotifyAll(%s,SyncLibrary,{})' % ADDON_ID)
+
     def _add_tracks(self, handle, tracks, fav_ids=None, content='songs', list_context=None):
         self.xbmcplugin.setContent(handle, content)
         fav_ids = fav_ids if fav_ids is not None else self.store.favorite_ids()
         signed_in = self.oauth.is_signed_in()
         playback_mode = normalize_playback_mode(self._get_setting('playback_mode', 'audio_only'))
-        norm_tracks = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
+        norm_tracks = []
+        for x in (tracks or []):
+            if isinstance(x, dict) and x.get('type') == 'track' and x.get('video_id'):
+                norm_tracks.append(x)
+            else:
+                norm = normalize_track(x)
+                if norm is not None:
+                    norm_tracks.append(norm)
 
         # In video modes, use play_queue so items load into PLAYLIST_VIDEO instead of PLAYLIST_MUSIC.
         # In audio_only mode, emit native IsPlayable=true track URLs so Kodi queues the directory
@@ -336,52 +346,79 @@ class YTMPlugin(object):
             ctx_key = 'listctx:' + list_context
             self.store.cache_set(ctx_key, norm_tracks, ttl=1800)
 
+        # Hoist localized context menu labels once outside the track loop.
+        loc_play_next = self._loc(32118)
+        loc_add_queue = self._loc(32119)
+        loc_radio = self._loc(32117)
+        loc_alt_mode = self._loc(32120 if playback_mode == 'audio_only' else 32121)
+        alt_mode = 'always_video' if playback_mode == 'audio_only' else 'audio_only'
+        loc_fav_add = self._loc(32123)
+        loc_fav_rem = self._loc(32124)
+        loc_like = self._loc(32125)
+        loc_artist = self._loc(32127)
+        loc_album = self._loc(32128)
+        loc_lyrics = self._loc(32129)
+
+        base = routes.PLUGIN_BASE
+        total = len(norm_tracks)
+        batch = []
+
         for index, track in enumerate(norm_tracks):
             vid = track['video_id']
+            title = track.get('title') or vid
+            artist = track.get('artist') or ''
+            album = track.get('album') or ''
+            dur = track.get('duration') or ''
+            thumb = track.get('thumbnail') or ''
             if ctx_key:
-                url = routes.build_url(routes.PLUGIN_BASE, 'play_queue', ctx=ctx_key, index=index)
+                url = '%splay_queue?ctx=%s&index=%d' % (base, quote(ctx_key, safe=''), index)
                 is_playable = False
             else:
                 url = kodi_bridge.track_plugin_url(track)
                 is_playable = True
             li = kodi_bridge.build_kodi_listitem(self.xbmcgui, track, url=url, is_playable=is_playable)
-            # Context menu
-            cm = []
-            payload_json = json.dumps(track, ensure_ascii=False)
-            cm.append((self._loc(32118), 'RunPlugin(%s)' % routes.build_url(
-                routes.PLUGIN_BASE, 'queue_op', op='next', track=payload_json)))
-            cm.append((self._loc(32119), 'RunPlugin(%s)' % routes.build_url(
-                routes.PLUGIN_BASE, 'queue_op', op='add', track=payload_json)))
-            cm.append((self._loc(32117), 'Container.Update(%s)' % routes.build_url(
-                routes.PLUGIN_BASE, 'radio/' + vid)))
-            if playback_mode == 'audio_only':
-                cm.append((self._loc(32120), 'RunPlugin(%s)' % routes.build_url(
-                    routes.PLUGIN_BASE, 'play_single', video_id=vid, mode='always_video',
-                    title=track['title'], artist=track['artist'], album=track['album'],
-                    duration=track['duration'] or '', thumb=track['thumbnail'])))
+
+            # Build compact JSON payload once per track for queue and favorite context actions.
+            compact = {
+                'video_id': vid,
+                'title': title,
+                'artist': artist,
+                'album': album,
+                'duration': track.get('duration') or 0,
+                'thumbnail': thumb,
+            }
+            enc_payload = quote(json.dumps(compact, ensure_ascii=False, separators=(',', ':')), safe='')
+            cm = [
+                (loc_play_next, 'RunPlugin(%squeue_op?op=next&track=%s)' % (base, enc_payload)),
+                (loc_add_queue, 'RunPlugin(%squeue_op?op=add&track=%s)' % (base, enc_payload)),
+                (loc_radio, 'Container.Update(%sradio/%s)' % (base, vid)),
+                (loc_alt_mode, 'RunPlugin(%s)' % routes.build_url(
+                    base, 'play_single', video_id=vid, mode=alt_mode,
+                    title=title, artist=artist, album=album, duration=dur, thumb=thumb)),
+            ]
+            if vid in fav_ids:
+                cm.append((loc_fav_rem, 'RunPlugin(%smanage?op=remove&list=favorites&id=%s)' % (base, vid)))
             else:
-                cm.append((self._loc(32121), 'RunPlugin(%s)' % routes.build_url(
-                    routes.PLUGIN_BASE, 'play_single', video_id=vid, mode='audio_only',
-                    title=track['title'], artist=track['artist'], album=track['album'],
-                    duration=track['duration'] or '', thumb=track['thumbnail'])))
-            is_fav = vid in fav_ids
-            cm.append((self._loc(32124 if is_fav else 32123), 'RunPlugin(%s)' % routes.build_url(
-                routes.PLUGIN_BASE, 'manage', op='remove' if is_fav else 'add', list='favorites',
-                id=vid, item='' if is_fav else payload_json)))
+                cm.append((loc_fav_add, 'RunPlugin(%smanage?op=add&list=favorites&id=%s&item=%s)' % (base, vid, enc_payload)))
             if signed_in:
-                cm.append((self._loc(32125), 'RunPlugin(%s)' % routes.build_url(
-                    routes.PLUGIN_BASE, 'rate', video_id=vid, rating='LIKE')))
-            if track.get('artist_id'):
-                cm.append((self._loc(32127), 'Container.Update(%s)' % routes.build_url(
-                    routes.PLUGIN_BASE, 'artist/' + track['artist_id'])))
-            if track.get('album_id'):
-                cm.append((self._loc(32128), 'Container.Update(%s)' % routes.build_url(
-                    routes.PLUGIN_BASE, 'album/' + track['album_id'])))
-            cm.append((self._loc(32129), 'RunPlugin(%s)' % routes.build_url(
-                routes.PLUGIN_BASE, 'lyrics', title=track['title'], artist=track['artist'],
-                album=track['album'], duration=track['duration'] or '')))
+                cm.append((loc_like, 'RunPlugin(%srate?video_id=%s&rating=LIKE)' % (base, vid)))
+            artist_id = track.get('artist_id')
+            if artist_id:
+                cm.append((loc_artist, 'Container.Update(%sartist/%s)' % (base, artist_id)))
+            album_id = track.get('album_id')
+            if album_id:
+                cm.append((loc_album, 'Container.Update(%salbum/%s)' % (base, album_id)))
+            cm.append((loc_lyrics, 'RunPlugin(%s)' % routes.build_url(
+                base, 'lyrics', title=title, artist=artist, album=album, duration=dur)))
             li.addContextMenuItems(cm)
-            self.xbmcplugin.addDirectoryItem(handle, url, li, isFolder=False, totalItems=len(norm_tracks))
+            batch.append((url, li, False))
+
+        add_batch = getattr(self.xbmcplugin, 'addDirectoryItems', None)
+        if callable(add_batch):
+            add_batch(handle, batch, totalItems=total)
+        else:
+            for item_url, item_li, is_dir in batch:
+                self.xbmcplugin.addDirectoryItem(handle, item_url, item_li, isFolder=is_dir, totalItems=total)
 
     # --- Route Handlers ---
 
@@ -565,6 +602,7 @@ class YTMPlugin(object):
             self._notify('Signed in as %s' % acct)
         else:
             self._notify('Google TV OAuth signed in')
+        self._trigger_library_sync()
         self.xbmc.executebuiltin('Container.Refresh')
 
     def _auth_start(self):
@@ -689,38 +727,21 @@ class YTMPlugin(object):
             return
 
         if first == 'liked':
-            tracks = []
-            seen = set()
-            if self.oauth.is_signed_in():
-                try:
-                    for item in self.client.get_liked_songs(limit=200):
-                        vid = item.get('video_id')
-                        if vid and vid not in seen:
-                            seen.add(vid)
-                            tracks.append(item)
-                except Exception as exc:
-                    self._log('Liked songs error: %s' % exc, self.xbmc.LOGWARNING)
-            for item in self.store.get_favorites(limit=500):
-                vid = item.get('video_id')
-                if vid and vid not in seen:
-                    seen.add(vid)
-                    tracks.append(item)
+            tracks, needs_refresh = self.ctrl.get_liked_songs_cached()
             self._add_tracks(handle, tracks, list_context='liked')
             self.xbmcplugin.endOfDirectory(handle)
+            if needs_refresh:
+                self._trigger_library_sync()
             return
 
         if first == 'playlists':
             self.xbmcplugin.setContent(handle, 'files')
-            pls = []
-            if self.oauth.is_signed_in():
-                try:
-                    pls.extend(self.client.get_library_playlists(limit=100))
-                except Exception as exc:
-                    self._log('Library playlists error: %s' % exc, self.xbmc.LOGWARNING)
-            pls.extend(self.store.list_local_playlists())
+            pls, needs_refresh = self.ctrl.get_library_playlists_cached()
             for pl in pls:
                 self._add_folder(handle, pl['title'], 'playlist/' + pl['id'], thumb=pl.get('thumbnail', ''), subtitle=pl.get('subtitle', ''))
             self.xbmcplugin.endOfDirectory(handle)
+            if needs_refresh:
+                self._trigger_library_sync()
             return
 
         if first == 'local_playlists':
@@ -733,18 +754,22 @@ class YTMPlugin(object):
 
         if first == 'albums':
             self.xbmcplugin.setContent(handle, 'albums')
-            albums = self.client.get_library_albums(limit=100) if self.oauth.is_signed_in() else []
+            albums, needs_refresh = self.ctrl.get_library_albums_cached()
             for alb in albums:
                 self._add_folder(handle, alb['title'], 'album/' + alb['id'], thumb=alb.get('thumbnail', ''), subtitle=alb.get('subtitle', ''))
             self.xbmcplugin.endOfDirectory(handle)
+            if needs_refresh:
+                self._trigger_library_sync()
             return
 
         if first == 'artists':
             self.xbmcplugin.setContent(handle, 'artists')
-            artists = self.client.get_library_artists(limit=100) if self.oauth.is_signed_in() else []
+            artists, needs_refresh = self.ctrl.get_library_artists_cached()
             for art in artists:
                 self._add_folder(handle, art['title'], 'artist/' + art['id'], thumb=art.get('thumbnail', ''), subtitle=art.get('subtitle', ''))
             self.xbmcplugin.endOfDirectory(handle)
+            if needs_refresh:
+                self._trigger_library_sync()
             return
 
         if first == 'charts':
@@ -926,6 +951,8 @@ class YTMPlugin(object):
             rating = params.get('rating') or 'LIKE'
             if valid_video_id(vid) and self.oauth.is_signed_in():
                 ok = self.client.rate_song(vid, rating)
+                if ok:
+                    self._trigger_library_sync()
                 self._notify('Liked on YouTube Music' if ok else 'Could not update like')
             return
 

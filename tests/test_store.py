@@ -54,6 +54,21 @@ class ModelsAndStoreTest(unittest.TestCase):
         self.store.cache_prune(now=1061)
         self.assertIsNone(self.store.cache_get('k1', now=1000))
 
+    def test_cache_get_stale_and_prune_preserves_library_cache(self):
+        self.store.cache_set('lib:liked', {'tracks': [1, 2], 'complete': True}, ttl=60, now=1000)
+        val_fresh, is_fresh = self.store.cache_get_stale('lib:liked', now=1030)
+        self.assertEqual(val_fresh, {'tracks': [1, 2], 'complete': True})
+        self.assertTrue(is_fresh)
+
+        val_stale, is_fresh_2 = self.store.cache_get_stale('lib:liked', now=1500)
+        self.assertEqual(val_stale, {'tracks': [1, 2], 'complete': True})
+        self.assertFalse(is_fresh_2)
+
+        # Pruning expired transient keys must keep lib:* entries for instant stale-while-revalidate.
+        self.store.cache_prune(now=1500)
+        val_after, _ = self.store.cache_get_stale('lib:liked', now=1500)
+        self.assertEqual(val_after, {'tracks': [1, 2], 'complete': True})
+
     def test_history_listen_again_favorites_and_local_playlists(self):
         t1 = {'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}
         t2 = {'video_id': 'dQw4w9WgXcQ', 'title': 'Never Gonna', 'artist': 'Rick Astley', 'duration': 213}
