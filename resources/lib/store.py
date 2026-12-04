@@ -14,8 +14,10 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 import uuid
+import weakref
 
 from models import normalize_track, valid_video_id
 
@@ -24,6 +26,32 @@ DB_FILENAME = 'ytm4k.db'
 CREDS_FILENAME = 'oauth_credentials.json'
 MAX_HISTORY = 500
 MAX_SEARCHES = 50
+STALE_CATALOG_MAX_AGE = 7 * 86400
+_JSON_SEP = (',', ':')
+
+
+def _json_dumps(value):
+    return json.dumps(value, ensure_ascii=False, separators=_JSON_SEP)
+
+
+class _ConnHolder(object):
+    """Thread-local owner of one SQLite connection; the connection closes when the owner thread exits."""
+
+    __slots__ = ('conn', '__weakref__')
+
+    def __init__(self, conn):
+        self.conn = conn
+
+
+def _close_holders(holders, lock):
+    with lock:
+        items = list(holders)
+        holders.clear()
+    for holder in items:
+        try:
+            holder.conn.close()
+        except Exception:
+            pass
 
 
 class Store(object):
@@ -34,24 +62,59 @@ class Store(object):
         os.makedirs(self.profile_dir, exist_ok=True)
         self.db_path = os.path.join(self.profile_dir, DB_FILENAME)
         self.creds_path = os.path.join(self.profile_dir, CREDS_FILENAME)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        # Weak references only: thread exit drops the thread-local holder, which closes the connection.
+        self._conns = weakref.WeakSet()
+        self._oauth_lock = threading.Lock()
+        self._oauth_stat = None
+        self._oauth_cache = None
+        self._oauth_version = 0
+        self._kv_version = 0
+        self._finalizer = weakref.finalize(self, _close_holders, self._conns, self._conns_lock)
         self._init_db()
+
+    def _open_conn(self):
+        # Each thread owns a dedicated connection via self._local; check_same_thread=False lets Store.close() close worker connections on shutdown.
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA busy_timeout=15000')
+        conn.execute('PRAGMA foreign_keys=ON')
+        conn.execute('PRAGMA temp_store=MEMORY')
+        conn.execute('PRAGMA cache_size=-4000')
+        holder = _ConnHolder(conn)
+        weakref.finalize(holder, conn.close)
+        with self._conns_lock:
+            self._conns.add(holder)
+        self._local.holder = holder
+        return conn
+
+    def _get_conn(self):
+        holder = getattr(self._local, 'holder', None)
+        if holder is not None:
+            try:
+                # total_changes raises ProgrammingError when Store.close() closed this connection.
+                holder.conn.total_changes
+                return holder.conn
+            except sqlite3.ProgrammingError:
+                self._local.holder = None
+        return self._open_conn()
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute('PRAGMA journal_mode=WAL')
-            conn.execute('PRAGMA synchronous=NORMAL')
-            conn.execute('PRAGMA busy_timeout=15000')
-            conn.execute('PRAGMA foreign_keys=ON')
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        conn = self._get_conn()
+        with conn:
+            yield conn
+
+    def close(self):
+        """Close all open thread-local SQLite connections."""
+        self._local.holder = None
+        _close_holders(self._conns, self._conns_lock)
 
     def _init_db(self):
         with self._connect() as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS cache (
@@ -136,32 +199,51 @@ class Store(object):
             return default
 
     def set_kv(self, key, value):
-        payload = json.dumps(value, ensure_ascii=False)
+        payload = _json_dumps(value)
         with self._connect() as conn:
             conn.execute(
                 'INSERT INTO kv(key, value_json) VALUES (?, ?) '
                 'ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json',
                 (key, payload),
             )
+        self._kv_version += 1
 
     def delete_kv(self, key):
         with self._connect() as conn:
             conn.execute('DELETE FROM kv WHERE key = ?', (key,))
+        self._kv_version += 1
 
     # --- OAuth Credentials (0600 private file, outside SQLite cache) ---
 
     def load_oauth(self):
-        if not os.path.exists(self.creds_path):
+        try:
+            st = os.stat(self.creds_path)
+        except OSError:
+            with self._oauth_lock:
+                if self._oauth_stat is not None or self._oauth_cache is not None:
+                    self._oauth_stat = None
+                    self._oauth_cache = None
+                    self._oauth_version += 1
             return {}
+        sig = (st.st_mtime_ns, st.st_size)
+        with self._oauth_lock:
+            if self._oauth_stat == sig and self._oauth_cache is not None:
+                return dict(self._oauth_cache)
         try:
             with open(self.creds_path, 'r', encoding='utf-8') as handle:
                 data = json.load(handle)
-            return data if isinstance(data, dict) else {}
+            parsed = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
+        with self._oauth_lock:
+            self._oauth_stat = sig
+            self._oauth_cache = dict(parsed)
+            self._oauth_version += 1
+        return dict(parsed)
 
     def save_oauth(self, data):
-        payload = json.dumps(data or {}, indent=2, sort_keys=True)
+        clean = dict(data or {})
+        payload = json.dumps(clean, sort_keys=True, separators=_JSON_SEP)
         fd, tmp_path = tempfile.mkstemp(prefix='.oauth-', dir=self.profile_dir)
         try:
             os.chmod(tmp_path, 0o600)
@@ -173,10 +255,23 @@ class Store(object):
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
             raise
+        try:
+            st = os.stat(self.creds_path)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        with self._oauth_lock:
+            self._oauth_stat = sig
+            self._oauth_cache = clean if sig is not None else None
+            self._oauth_version += 1
 
     def clear_oauth(self):
         if os.path.exists(self.creds_path):
             os.unlink(self.creds_path)
+        with self._oauth_lock:
+            self._oauth_stat = None
+            self._oauth_cache = None
+            self._oauth_version += 1
 
     def has_oauth_tokens(self):
         data = self.load_oauth()
@@ -198,23 +293,33 @@ class Store(object):
             ).fetchone()
         if row is None:
             return None, False
+        raw_json = row['value_json']
         try:
-            value = json.loads(row['value_json'])
+            value = json.loads(raw_json)
         except ValueError:
             return None, False
         is_fresh = (row['ttl'] <= 0) or ((ts - row['updated_at']) <= row['ttl'])
         return value, is_fresh
 
     def cache_set(self, key, value, ttl=900, now=None):
+        """Store a cache value; return False when the stored row already holds the same JSON (only TTL refreshes)."""
         ts = time.time() if now is None else now
-        payload = json.dumps(value, ensure_ascii=False)
+        payload = _json_dumps(value)
         with self._connect() as conn:
+            # Compare against the row in SQLite inside the write transaction, so a write from another process is never skipped.
+            cur = conn.execute(
+                'UPDATE cache SET updated_at = ?, ttl = ? WHERE key = ? AND value_json = ?',
+                (ts, float(ttl), key, payload),
+            )
+            if cur.rowcount > 0:
+                return False
             conn.execute(
                 'INSERT INTO cache(key, value_json, updated_at, ttl) VALUES (?, ?, ?, ?) '
                 'ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, '
                 'updated_at = excluded.updated_at, ttl = excluded.ttl',
                 (key, payload, ts, float(ttl)),
             )
+        return True
 
     def cache_delete(self, prefix=''):
         with self._connect() as conn:
@@ -227,8 +332,13 @@ class Store(object):
         ts = time.time() if now is None else now
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM cache WHERE ttl > 0 AND (? - updated_at) > ttl AND key NOT LIKE 'lib:%'",
-                (ts,),
+                "DELETE FROM cache WHERE ttl > 0 AND (? - updated_at) > ttl "
+                "AND key NOT LIKE 'lib:%' "
+                "AND NOT ("
+                "  (key LIKE 'playlist:%' OR key LIKE 'album:%' OR key LIKE 'artist:%') "
+                "  AND (? - updated_at) <= ?"
+                ")",
+                (ts, ts, float(STALE_CATALOG_MAX_AGE)),
             )
 
     # --- Local Listen History & Listen Again ---
@@ -241,7 +351,7 @@ class Store(object):
         vid = norm['video_id']
         dur = float(duration or norm['duration'] or 0)
         pos = max(0.0, float(position or 0))
-        payload = json.dumps(norm, ensure_ascii=False)
+        payload = _json_dumps(norm)
         with self._connect() as conn:
             existing = conn.execute(
                 'SELECT play_count FROM history WHERE video_id = ?',
@@ -253,6 +363,11 @@ class Store(object):
                     'VALUES (?, ?, 1, ?, ?, ?)',
                     (vid, payload, ts, pos, dur),
                 )
+                conn.execute(
+                    'DELETE FROM history WHERE video_id NOT IN '
+                    '(SELECT video_id FROM history ORDER BY last_played DESC LIMIT ?)',
+                    (MAX_HISTORY,),
+                )
             else:
                 count = existing['play_count'] + (1 if increment else 0)
                 conn.execute(
@@ -260,11 +375,6 @@ class Store(object):
                     'position = ?, duration = ? WHERE video_id = ?',
                     (payload, count, ts, pos, dur, vid),
                 )
-            conn.execute(
-                'DELETE FROM history WHERE video_id NOT IN '
-                '(SELECT video_id FROM history ORDER BY last_played DESC LIMIT ?)',
-                (MAX_HISTORY,),
-            )
         return norm
 
     def get_history(self, limit=100):
@@ -319,7 +429,7 @@ class Store(object):
         if norm is None:
             return False
         ts = time.time() if now is None else now
-        payload = json.dumps(norm, ensure_ascii=False)
+        payload = _json_dumps(norm)
         with self._connect() as conn:
             conn.execute(
                 'INSERT INTO favorites(video_id, track_json, added_at) VALUES (?, ?, ?) '
@@ -404,7 +514,7 @@ class Store(object):
         if norm is None:
             return False
         ts = time.time() if now is None else now
-        payload = json.dumps(norm, ensure_ascii=False)
+        payload = _json_dumps(norm)
         with self._connect() as conn:
             pos_row = conn.execute(
                 'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM local_playlist_items WHERE playlist_id = ?',
@@ -470,6 +580,24 @@ class Store(object):
                 'ON CONFLICT(audio_id) DO UPDATE SET music_video_id = excluded.music_video_id, '
                 'updated_at = excluded.updated_at',
                 (audio_id, mv, ts),
+            )
+
+    def set_music_video_ids(self, pairs, now=None):
+        """Batch-insert (audio_id, music_video_id) pairs into video_map."""
+        ts = time.time() if now is None else now
+        rows = [
+            (audio_id, mv_id, ts)
+            for audio_id, mv_id in (pairs or ())
+            if valid_video_id(audio_id) and valid_video_id(mv_id) and audio_id != mv_id
+        ]
+        if not rows:
+            return
+        with self._connect() as conn:
+            conn.executemany(
+                'INSERT INTO video_map(audio_id, music_video_id, updated_at) VALUES (?, ?, ?) '
+                'ON CONFLICT(audio_id) DO UPDATE SET music_video_id = excluded.music_video_id, '
+                'updated_at = excluded.updated_at',
+                rows,
             )
 
     # --- Lyrics Cache ---

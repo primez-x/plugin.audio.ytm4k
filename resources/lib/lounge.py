@@ -20,17 +20,18 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
-import http.client
+import io
 import json
 import random
+import socket
 import string
 import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 
+import http_pool
 from models import valid_video_id
 
 
@@ -143,111 +144,41 @@ def parse_bind_chunks(raw_text):
     return events
 
 
-def _default_open(url, data=None, headers=None, timeout=30):
+def _default_open(url, data=None, headers=None, timeout=75):
     req_headers = {'User-Agent': USER_AGENT}
     if headers:
         req_headers.update(headers)
     method = 'POST' if data is not None else 'GET'
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return http_pool.open_stream(
+        method, url, body=data, headers=req_headers, timeout=timeout,
+        idempotent=(method == 'GET'),
+    )
 
 
 def _default_request(url, data=None, headers=None, timeout=30):
-    with _default_open(url, data=data, headers=headers, timeout=timeout) as resp:
-        return resp.read()
+    req_headers = {'User-Agent': USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+    method = 'POST' if data is not None else 'GET'
+    status, resp_headers, raw = http_pool.request(
+        method, url, body=data, headers=req_headers, timeout=timeout,
+        accept_gzip=True, idempotent=(method == 'GET'),
+    )
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, 'HTTP %d' % status, resp_headers, io.BytesIO(raw))
+    return raw
 
 
-class _KeepAlivePoster(object):
-    """Persistent HTTP/1.1 keep-alive POST client for serialized Lounge events."""
+class _KeepAlivePoster(http_pool.KeepAlivePoster):
+    """Stoppable HTTP/1.1 keep-alive POST helper for serialized Lounge events."""
 
     def __init__(self, timeout=10, stop_event=None):
-        self._timeout = timeout
-        self._stop = stop_event
-        self._conn_lock = threading.Lock()
-        self._conn = None
-        self._target = None
-
-    def _is_stopped(self):
-        return self._stop is not None and self._stop.is_set()
-
-    def close(self):
-        with self._conn_lock:
-            conn = self._conn
-            self._conn = None
-            self._target = None
-        if conn is not None:
-            sock_obj = getattr(conn, 'sock', None)
-            if sock_obj is not None:
-                try:
-                    sock_obj.shutdown(2)
-                except Exception:
-                    pass
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-    def _connect(self, scheme, host, port, timeout):
-        target = (scheme, host, port)
-        with self._conn_lock:
-            if self._is_stopped():
-                raise OSError('Poster stopped')
-            if self._conn is not None and self._target == target:
-                return self._conn
-            old_conn = self._conn
-            if scheme == 'https':
-                conn = http.client.HTTPSConnection(host, port or 443, timeout=timeout)
-            else:
-                conn = http.client.HTTPConnection(host, port or 80, timeout=timeout)
-            self._conn = conn
-            self._target = target
-        if old_conn is not None:
-            try:
-                old_conn.close()
-            except Exception:
-                pass
-        return conn
-
-    def post(self, url, data, headers=None, timeout=None):
-        parts = urllib.parse.urlsplit(url)
-        scheme = parts.scheme or 'https'
-        host = parts.hostname
-        port = parts.port
-        path = parts.path or '/'
-        if parts.query:
-            path = path + '?' + parts.query
-        req_headers = {'User-Agent': USER_AGENT, 'Connection': 'keep-alive'}
-        if headers:
-            req_headers.update(headers)
-        effective_timeout = self._timeout if timeout is None else timeout
-
-        for attempt in range(2):
-            if self._is_stopped():
-                raise OSError('Poster stopped')
-            conn = self._connect(scheme, host, port, effective_timeout)
-            try:
-                conn.request('POST', path, body=data, headers=req_headers)
-                resp = conn.getresponse()
-                body = resp.read()
-                if resp.status >= 400:
-                    self.close()
-                    raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
-                return body
-            except (
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine,
-                http.client.CannotSendRequest,
-                BrokenPipeError,
-                ConnectionResetError,
-            ):
-                self.close()
-                if attempt == 1 or self._is_stopped():
-                    raise
-            except urllib.error.HTTPError:
-                raise
-            except Exception:
-                self.close()
-                raise
+        super(_KeepAlivePoster, self).__init__(
+            timeout=timeout,
+            stop_event=stop_event,
+            default_headers={'User-Agent': USER_AGENT},
+            idempotent=True,
+        )
 
 
 def _parse_bool_arg(value):
@@ -349,7 +280,7 @@ class LoungeReceiver(object):
             headers={'Content-Type': 'application/x-www-form-urlencoded'},
             timeout=15,
         )
-        data = json.loads(raw.decode('utf-8'))
+        data = json.loads(raw)
         screens = data.get('screens') or []
         if not screens or not screens[0].get('loungeToken'):
             raise RuntimeError('No loungeToken returned for screen_id')
@@ -468,7 +399,7 @@ class LoungeReceiver(object):
         self.connected = bool(self.sid)
         return self.connected
 
-    def poll_once(self, timeout=45):
+    def poll_once(self, timeout=75):
         """Stream one bc/bind back-channel session and dispatch chunks incrementally."""
         if not self.sid:
             self.open_session()
@@ -480,19 +411,28 @@ class LoungeReceiver(object):
         }))
         url = BIND_URL + '?' + query
         if self._http_stream is None:
-            raw = self._http(url, data=None, headers=None, timeout=timeout)
+            try:
+                raw = self._http(url, data=None, headers=None, timeout=timeout)
+            except (socket.timeout, TimeoutError):
+                return []
             events = parse_bind_chunks(raw)
             self._handle_events(events)
             return events
 
         all_events = []
-        resp = self._http_stream(url, data=None, headers=None, timeout=timeout)
+        try:
+            resp = self._http_stream(url, data=None, headers=None, timeout=timeout)
+        except (socket.timeout, TimeoutError):
+            return all_events
         with self._lock:
             self._active_stream = resp
         try:
             buf = ''
             while not self._stop.is_set():
-                line = resp.readline()
+                try:
+                    line = resp.readline()
+                except (socket.timeout, TimeoutError):
+                    break
                 if not line:
                     break
                 text = line.decode('utf-8', errors='replace') if isinstance(line, bytes) else str(line)
@@ -501,7 +441,10 @@ class LoungeReceiver(object):
                     target_len = int(stripped)
                     chunk = ''
                     while len(chunk) < target_len and not self._stop.is_set():
-                        part = resp.readline()
+                        try:
+                            part = resp.readline()
+                        except (socket.timeout, TimeoutError):
+                            break
                         if not part:
                             break
                         chunk += part.decode('utf-8', errors='replace') if isinstance(part, bytes) else str(part)
@@ -974,7 +917,7 @@ class LoungeReceiver(object):
                 if not self.sid:
                     self.open_session()
                     backoff = 2.0
-                self.poll_once(timeout=40)
+                self.poll_once(timeout=75)
             except urllib.error.HTTPError as exc:
                 self.sid = ''
                 self.connected = False
@@ -984,9 +927,17 @@ class LoungeReceiver(object):
                 self._stop.wait(backoff)
                 backoff = min(backoff * 2.0, 60.0)
             except Exception as exc:
+                timed_out = isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(
+                    getattr(exc, 'reason', None), (socket.timeout, TimeoutError))
+                if timed_out and self.sid:
+                    # Normal long-poll expiry: preserve valid SID and re-bind cleanly.
+                    continue
                 self.sid = ''
                 self.connected = False
-                self._log('Lounge error: %s; retrying in %.0fs' % (exc, backoff))
+                if timed_out:
+                    self._log('Lounge session open timed out; retrying in %.0fs' % backoff)
+                else:
+                    self._log('Lounge error: %s; retrying in %.0fs' % (exc, backoff))
                 self._stop.wait(backoff)
                 backoff = min(backoff * 2.0, 60.0)
 
@@ -998,13 +949,20 @@ class LoungeReceiver(object):
             self._active_stream = None
             self._tx_cond.notify_all()
         if stream is not None:
-            try:
-                raw_sock = getattr(getattr(stream, 'fp', None), 'raw', None)
-                sock_obj = getattr(raw_sock, '_sock', None)
-                if sock_obj is not None:
-                    sock_obj.shutdown(2)
-            except Exception:
-                pass
+            shutdown_fn = getattr(stream, 'shutdown_socket', None)
+            if callable(shutdown_fn):
+                try:
+                    shutdown_fn()
+                except Exception:
+                    pass
+            else:
+                try:
+                    raw_sock = getattr(getattr(stream, 'fp', None), 'raw', None)
+                    sock_obj = getattr(raw_sock, '_sock', None)
+                    if sock_obj is not None:
+                        sock_obj.shutdown(2)
+                except Exception:
+                    pass
             try:
                 stream.close()
             except Exception:

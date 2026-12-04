@@ -147,7 +147,7 @@ class SSDPResponder(object):
         sock.bind(('', SSDP_PORT))
         mreq = struct.pack('4sl', socket.inet_aton(SSDP_ADDR), socket.INADDR_ANY)
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        sock.settimeout(1.0)
+        sock.settimeout(5.0)
         self._sock = sock
         self._thread = threading.Thread(target=self._run, name='ytm4k-ssdp', daemon=True)
         self._thread.start()
@@ -169,11 +169,16 @@ class SSDPResponder(object):
 
     def stop(self):
         self._stop.set()
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)

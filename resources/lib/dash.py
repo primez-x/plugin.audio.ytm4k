@@ -22,9 +22,31 @@
 
 import os
 import re
+import sys
 import tempfile
 import time
 from xml.sax.saxutils import escape, quoteattr
+
+LINUX_MANIFEST_DIR = '/tmp/ytm4k-dash'
+
+
+def default_manifest_dir(profile_dir):
+    """Store ephemeral DASH manifests in tmpfs on Linux, falling back to profile_dir."""
+    fallback = os.path.join(str(profile_dir), 'dash')
+    if sys.platform.startswith('linux'):
+        try:
+            os.makedirs(LINUX_MANIFEST_DIR, mode=0o700, exist_ok=True)
+            st = os.lstat(LINUX_MANIFEST_DIR)
+            if (
+                not os.path.islink(LINUX_MANIFEST_DIR)
+                and os.path.isdir(LINUX_MANIFEST_DIR)
+                and (not hasattr(os, 'getuid') or st.st_uid == os.getuid())
+                and os.access(LINUX_MANIFEST_DIR, os.W_OK | os.X_OK)
+            ):
+                return LINUX_MANIFEST_DIR
+        except OSError:
+            pass
+    return fallback
 
 HDR_TRANSFERS = ('COLOR_TRANSFER_CHARACTERISTICS_SMPTEST2084',
                  'COLOR_TRANSFER_CHARACTERISTICS_ARIB_STD_B67')

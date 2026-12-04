@@ -7,9 +7,9 @@
     receiver, SSDP DIAL advertiser, SponsorBlock music-video skipper,
     next-track prebuffering, Autoplay radio mix, and skin OSD Home properties.
 
-    Network calls triggered by the 1-second monitor loop (SponsorBlock,
-    Autoplay Radio, Lounge state push) run on daemon worker threads so Kodi
-    abort handling is never blocked.
+    Playback, queue, and volume state stay cached in memory and refresh on
+    Kodi Monitor notifications or track transitions so idle and steady
+    playback generate minimal JSON-RPC and GUI property traffic.
 
     SPDX-License-Identifier: GPL-2.0-only
 """
@@ -35,6 +35,7 @@ import controller as ctrl_mod  # noqa: E402
 import dash  # noqa: E402
 import dial  # noqa: E402
 import discovery  # noqa: E402
+import http_pool  # noqa: E402
 import innertube  # noqa: E402
 import js_solver  # noqa: E402
 import kodi_bridge  # noqa: E402
@@ -49,6 +50,8 @@ import webcast  # noqa: E402
 
 ADDON_ID = 'plugin.audio.ytm4k'
 SAVE_INTERVAL = 30.0
+PRUNE_INTERVAL = 6 * 3600.0
+SSE_PLAYING_PUSH_INTERVAL = 5.0
 PREBUFFER_LEAD_SEC = 25.0
 AUTOPLAY_LEAD_SEC = 15.0
 # Seconds without a YTM4K stream before remotes are told that playback stopped,
@@ -110,7 +113,7 @@ class YTMService(object):
             log=self._log,
         )
         self._migrate_gui_secret()
-        self.manifests = dash.ManifestStore(os.path.join(self.profile_dir, 'dash'))
+        self.manifests = dash.ManifestStore(dash.default_manifest_dir(self.profile_dir))
         self.proxy = None
         self.http_server = None
         self.peer_discovery = None
@@ -123,17 +126,39 @@ class YTMService(object):
         self._net_snapshot = None
         self._audio_snap = None
 
-        # Per-track runtime state
+        # Per-track runtime state and event-driven caches
         self._loaded_stream = ''
         self._skips = None
         self._skips_for_stream = ''
         self._prev_sample = None
         self._saved_at = 0.0
+        self._last_prune_at = 0.0
+        self._last_sse_push = 0.0
         self._prebuffered_for = ''
         self._autoplayed_for = ''
         self._last_lounge_sig = None
         self._last_lounge_vol = None
         self._lounge_idle_ticks = 0
+
+        self._vol_cache = None  # (volume, muted) updated by Application.OnVolumeChanged
+        self._playlist_rev = 0
+        # Monotonic generations: a notification bumps *_gen; a refresh records the generation read before the refresh in *_seen.
+        self._snap_gen = 1
+        self._snap_seen = 0
+        self._item_gen = 1
+        self._item_seen = 0
+        self._last_playing_file = ''
+        self._last_pos = None
+        self._cached_playerid = None
+        self._cached_ptype = ''
+        self._cached_paused = False
+        self._cached_q_idx = 0
+        self._cached_item_key = None
+        self._cached_item = {}
+        self._cached_next_key = None
+        self._cached_next_item = None
+        self._last_next_props = None
+        self._status_snapshot = None
 
     def _migrate_gui_secret(self):
         self.ctrl.migrate_gui_credentials()
@@ -175,13 +200,13 @@ class YTMService(object):
             bool(self.oauth.is_signed_in()),
         )
 
-    def _sync_library_async(self, force=False):
-        if not self.oauth.is_signed_in():
+    def _sync_library_async(self, keys=None, force=False):
+        if not keys and not self.oauth.is_signed_in():
             return
 
         def _worker():
             try:
-                counts = self.ctrl.sync_library(force=force)
+                counts = self.ctrl.sync_library(force=force, keys=keys)
                 if counts:
                     self._log('Synced cloud library: %s' % counts)
             except Exception as exc:
@@ -193,12 +218,13 @@ class YTMService(object):
         """Apply Kodi settings updates without wiping proxy cache on display-only changes."""
         prev_signed_in = bool(self._audio_snap[3]) if self._audio_snap else False
         self._migrate_gui_secret()
+        self.ctrl.invalidate_auth_summary()
         audio_snap = self._audio_snapshot()
         if self.proxy is not None and audio_snap != self._audio_snap:
             self.proxy.invalidate()
         self._audio_snap = audio_snap
         now_signed_in = bool(audio_snap[3])
-        if now_signed_in and self.js_solver is not None:
+        if now_signed_in and self.js_solver is not None and self.ctrl.cached_premium_status() == 'yes':
             self.js_solver.warm_async()
         if now_signed_in and not prev_signed_in:
             self._sync_library_async(force=True)
@@ -214,7 +240,12 @@ class YTMService(object):
 
     def _resolve_audio(self, video_id):
         codec = self._setting('audio_codec', 'opus')
-        allow_sabr = bool(self.oauth.is_signed_in() and self.js_solver.has_qjs_binary())
+        is_non_premium = (self.ctrl.cached_premium_status() == 'no')
+        allow_sabr = bool(
+            self.oauth.is_signed_in()
+            and (not is_non_premium)
+            and self.js_solver.has_qjs_binary()
+        )
         try:
             return self.client.resolve_audio_stream(
                 video_id,
@@ -247,6 +278,47 @@ class YTMService(object):
         t = threading.Thread(target=target, name=name, daemon=True)
         t.start()
 
+    def _get_volume_cached(self):
+        with self._lock:
+            vol = self._vol_cache
+        if vol is not None:
+            return vol
+        vol = kodi_bridge.get_volume_state(self.xbmc)
+        with self._lock:
+            if self._vol_cache is None:
+                self._vol_cache = vol
+            return self._vol_cache
+
+    def get_cached_brief_state(self):
+        """Return (now_playing_title, playback_mode) from cached service state with zero JSON-RPC."""
+        with self._lock:
+            snap = dict(self._status_snapshot) if isinstance(self._status_snapshot, dict) else None
+        if snap is None or not snap.get('playing'):
+            return '', self.ctrl.playback_mode()
+        title = snap.get('title') or ''
+        artist = snap.get('artist') or ''
+        if artist and title:
+            title = '%s - %s' % (artist, title)
+        return title, self.ctrl.playback_mode()
+
+    def get_cached_status(self):
+        """Return cached playback + auth status snapshot for SSE with minimal JSON-RPC."""
+        with self._lock:
+            snap = dict(self._status_snapshot) if isinstance(self._status_snapshot, dict) else None
+        if snap is None:
+            return self.ctrl.get_status()
+        summary = self.ctrl.get_auth_summary()
+        snap['room_name'] = self.ctrl.room_name()
+        snap['playback_mode'] = self.ctrl.playback_mode()
+        snap['signed_in'] = summary['signed_in']
+        snap['oauth_configured'] = summary['oauth_configured']
+        snap['account_name'] = summary['account_name']
+        snap['account_handle'] = summary['account_handle']
+        snap['auth_status'] = summary['status_label']
+        snap['auth_validity'] = summary['validity']
+        snap['auth_premium'] = summary['premium']
+        return snap
+
     def handle_notification(self, sender, method, data):
         if sender == 'xbmc' and method == 'Application.OnVolumeChanged':
             try:
@@ -256,6 +328,11 @@ class YTMService(object):
             if isinstance(payload, dict) and 'volume' in payload:
                 vol = int(round(float(payload['volume'])))
                 muted = bool(payload.get('muted'))
+                with self._lock:
+                    self._vol_cache = (vol, muted)
+                    if isinstance(self._status_snapshot, dict):
+                        self._status_snapshot['volume'] = vol
+                        self._status_snapshot['muted'] = muted
                 self._last_lounge_vol = (vol, muted)
                 for recv in self.lounge_receivers.values():
                     if recv.has_senders:
@@ -263,15 +340,45 @@ class YTMService(object):
             if self.http_server:
                 self.http_server.notify_status_change()
             return
+        if sender == 'xbmc' and method in ('Playlist.OnAdd', 'Playlist.OnRemove', 'Playlist.OnClear'):
+            with self._lock:
+                self._playlist_rev += 1
+                # A removal before the current item shifts the queue index.
+                self._snap_gen += 1
+            if self.http_server:
+                self.http_server.notify_status_change()
+            return
         if sender == 'xbmc' and method in (
-            'Player.OnPlay', 'Player.OnAVStart', 'Player.OnPause', 'Player.OnResume', 'Player.OnSeek',
+            'Player.OnPlay', 'Player.OnAVStart', 'Player.OnAVChange',
+            'Player.OnPause', 'Player.OnResume', 'Player.OnSeek', 'Player.OnSpeedChanged',
         ):
+            with self._lock:
+                self._snap_gen += 1
+                if method in ('Player.OnPlay', 'Player.OnAVStart', 'Player.OnAVChange'):
+                    self._item_gen += 1
+                    self._playlist_rev += 1
+                elif method == 'Player.OnPause':
+                    self._cached_paused = True
+                    if isinstance(self._status_snapshot, dict):
+                        self._status_snapshot['paused'] = True
+                elif method == 'Player.OnResume':
+                    self._cached_paused = False
+                    if isinstance(self._status_snapshot, dict):
+                        self._status_snapshot['paused'] = False
             if self.http_server:
                 self.http_server.notify_status_change()
             if self._loaded_stream or method in ('Player.OnPlay', 'Player.OnAVStart'):
                 self._push_lounge_state_async()
             return
         if sender == 'xbmc' and method == 'Player.OnStop':
+            with self._lock:
+                self._snap_gen += 1
+                self._item_gen += 1
+                self._playlist_rev += 1
+                self._cached_playerid = None
+                self._cached_paused = False
+                # No pinned idle snapshot: get_cached_status() reads the live status until YTM4K plays again.
+                self._status_snapshot = None
             if self.http_server:
                 self.http_server.notify_status_change()
             return
@@ -288,16 +395,34 @@ class YTMService(object):
         elif name == 'ToggleMode':
             try:
                 self.ctrl.toggle_playback_mode(reopen=True)
+                with self._lock:
+                    self._playlist_rev += 1
+                    self._snap_gen += 1
                 if self.http_server:
                     self.http_server.notify_status_change()
             except Exception as exc:
                 self._log('ToggleMode failed: %s' % exc, self.xbmc.LOGWARNING)
         elif name == 'SyncLibrary':
-            self._sync_library_async(force=True)
+            try:
+                payload = json.loads(data) if isinstance(data, str) and data else (data if isinstance(data, dict) else {})
+            except (TypeError, ValueError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            raw_keys = payload.get('keys')
+            keys = [str(k) for k in raw_keys if k] if isinstance(raw_keys, list) and raw_keys else None
+            if 'force' in payload:
+                force = bool(payload['force'])
+            else:
+                # Legacy empty payload {} forces a full refresh; targeted keys default to force=False.
+                force = (keys is None)
+            self._sync_library_async(keys=keys, force=force)
 
     def start_subsystems(self):
-        self.store.cache_prune()
+        now = time.time()
+        self.store.cache_prune(now=now)
         self.manifests.prune()
+        self._last_prune_at = now
         self.ctrl.sync_auth_settings()
         if self.ctrl.auth_verification_stale():
             def _verify_worker():
@@ -310,7 +435,8 @@ class YTMService(object):
         self._audio_snap = self._audio_snapshot()
 
         if self.oauth.is_signed_in():
-            self.js_solver.warm_async()
+            if self.ctrl.cached_premium_status() == 'yes':
+                self.js_solver.warm_async()
             self._sync_library_async(force=False)
 
         if self.proxy is None:
@@ -339,7 +465,7 @@ class YTMService(object):
                     screen_name=room_name,
                     on_command=self.ctrl.handle_lounge_command,
                     get_state=self._lounge_state,
-                    get_volume=lambda: kodi_bridge.get_volume_state(self.xbmc),
+                    get_volume=self._get_volume_cached,
                     log=self._log,
                 )
                 for theme in lounge.THEMES
@@ -361,6 +487,7 @@ class YTMService(object):
                 device_uuid=device_uuid,
                 room_name=room_name,
                 log=self._log,
+                get_status=self.get_cached_status,
             )
             self.home.setProperty('YTM4K.HttpPort', str(self.http_server.port))
             self._log('HTTP server listening on %s:%d' % (bind_addr, self.http_server.port))
@@ -382,6 +509,7 @@ class YTMService(object):
                 device_uuid=device_uuid,
                 room_name=room_name,
                 log=self._log,
+                get_status=self.get_cached_status,
             )
             self.home.setProperty('YTM4K.HttpPort', str(self.http_server.port))
 
@@ -390,7 +518,7 @@ class YTMService(object):
                 device_uuid=device_uuid,
                 room_name=room_name,
                 http_port=self.http_server.port,
-                get_brief=self.ctrl.get_brief_state,
+                get_brief=self.get_cached_brief_state,
                 log=self._log,
             )
             self.http_server.discovery = self.peer_discovery
@@ -442,6 +570,8 @@ class YTMService(object):
                     kodi_bridge.queue_tracks(
                         self.xbmc, self.xbmcgui, radio[:10], play_next=False, playback_mode=mode
                     )
+                    with self._lock:
+                        self._playlist_rev += 1
             except Exception as exc:
                 self._log('Autoplay radio failed: %s' % exc, self.xbmc.LOGWARNING)
         self._spawn(worker, 'ytm4k-autoplay')
@@ -453,7 +583,8 @@ class YTMService(object):
             playing_file = player.getPlayingFile() if player.isPlaying() else ''
         except RuntimeError:
             playing_file = ''
-        state = kodi_bridge.get_playback_state(self.xbmc, self.home, playing_file=playing_file)
+        vol = self._get_volume_cached()
+        state = kodi_bridge.get_playback_state(self.xbmc, self.home, playing_file=playing_file, volume_state=vol)
         if not state.get('playing') or not state.get('is_ytm'):
             return {'playing': False, 'volume': state['volume'], 'muted': state['muted']}
         index = int(state.get('queue_index') or 0)
@@ -479,6 +610,7 @@ class YTMService(object):
                 stream_url=pending.get('stream_url') or playing_file,
                 is_video=bool(pending.get('is_video')),
             )
+            self._last_next_props = None
             self.store.record_play(
                 track,
                 position=0.0,
@@ -505,6 +637,7 @@ class YTMService(object):
                 stream_url=playing_file,
                 is_video=(state.get('player_type') == 'video'),
             )
+            self._last_next_props = None
 
     def _push_lounge_state_async(self):
         for recv in self.lounge_receivers.values():
@@ -514,6 +647,106 @@ class YTMService(object):
                 else:
                     recv.request_report()
 
+    def _build_tick_state(self, playing_file, pos, total):
+        """Build playback state using cached player/item/volume metadata; query JSON-RPC only on changes."""
+        vol, muted = self._get_volume_cached()
+        with self._lock:
+            snap_gen = self._snap_gen
+            snap_dirty = snap_gen != self._snap_seen
+            item_gen = self._item_gen
+            item_dirty = item_gen != self._item_seen
+            last_file = self._last_playing_file
+            last_pos = self._last_pos
+            playerid = self._cached_playerid
+            ptype = self._cached_ptype
+            paused = self._cached_paused
+            q_idx = self._cached_q_idx
+
+        file_changed = (playing_file != last_file)
+        pos_stalled = (last_pos is not None and pos == last_pos and not paused)
+        resumed = (last_pos is not None and pos != last_pos and paused)
+
+        if file_changed or snap_dirty or playerid is None or pos_stalled or resumed:
+            if file_changed or snap_dirty or playerid is None:
+                playerid, ptype = kodi_bridge.get_active_player(self.xbmc)
+            if playerid is not None:
+                props = kodi_bridge.jsonrpc(
+                    self.xbmc,
+                    'Player.GetProperties',
+                    {'playerid': playerid, 'properties': ['speed', 'position']},
+                ) or {}
+                if isinstance(props, dict):
+                    paused = (props.get('speed', 1) == 0)
+                    q_idx = int(props.get('position') or 0)
+            with self._lock:
+                self._cached_playerid = playerid
+                self._cached_ptype = ptype
+                self._cached_paused = paused
+                self._cached_q_idx = q_idx
+                self._snap_seen = snap_gen
+
+        item_key = (playing_file, q_idx, playerid)
+        if file_changed or item_dirty or item_key != self._cached_item_key:
+            item = {}
+            if playerid is not None:
+                item_resp = kodi_bridge.jsonrpc(
+                    self.xbmc,
+                    'Player.GetItem',
+                    {'playerid': playerid, 'properties': ['title', 'artist', 'album', 'thumbnail', 'duration', 'file']},
+                ) or {}
+                raw_item = item_resp.get('item') if isinstance(item_resp, dict) else {}
+                if isinstance(raw_item, dict):
+                    item = raw_item
+            with self._lock:
+                self._cached_item = item
+                self._cached_item_key = item_key
+                self._item_seen = item_gen
+        else:
+            item = self._cached_item
+
+        self._last_playing_file = playing_file
+        self._last_pos = pos
+        return kodi_bridge.build_playback_state(
+            self.home,
+            playing_file=playing_file,
+            playerid=playerid,
+            ptype=ptype,
+            playing=True,
+            paused=paused,
+            position=pos,
+            duration=total,
+            queue_index=q_idx,
+            volume=vol,
+            muted=muted,
+            item=item,
+        )
+
+    def _update_next_track_properties(self, next_item):
+        if next_item:
+            thumb = str(next_item.get('thumbnail') or '')
+            sig = (
+                True,
+                str(next_item.get('title') or ''),
+                str(next_item.get('artist') or ''),
+                str(next_item.get('album') or ''),
+                thumb,
+            )
+            if sig == self._last_next_props:
+                return
+            self._last_next_props = sig
+            self.home.setProperty('YTM4K.NextTrackAvailable', 'true')
+            self.home.setProperty('YTM4K.NextTrackTitle', sig[1])
+            self.home.setProperty('YTM4K.NextTrackArtist', sig[2])
+            self.home.setProperty('YTM4K.NextTrackAlbum', sig[3])
+            self.home.setProperty('YTM4K.NextTrackThumb', sig[4])
+            self.home.setProperty('YTM4K.NextTrackFanart', sig[4])
+        else:
+            sig = (False, '', '', '', '')
+            if sig == self._last_next_props:
+                return
+            self._last_next_props = sig
+            self.home.clearProperty('YTM4K.NextTrackAvailable')
+
     def tick(self, player, now=None):
         """One 1-second service iteration (non-blocking)."""
         ts = time.time() if now is None else now
@@ -522,6 +755,11 @@ class YTMService(object):
             self._restart_needed.clear()
             self.stop_subsystems()
             self.start_subsystems()
+
+        if self._last_prune_at > 0.0 and (ts - self._last_prune_at) >= PRUNE_INTERVAL:
+            self._last_prune_at = ts
+            self.store.cache_prune(now=ts)
+            self.manifests.prune()
 
         try:
             playing_file = player.getPlayingFile() if player.isPlaying() else ''
@@ -536,9 +774,17 @@ class YTMService(object):
                     self._loaded_stream = ''
                     self._skips = None
                     self._skips_for_stream = ''
+                    self._cached_item_key = None
+                    self._cached_next_key = None
+                    self._last_playing_file = ''
+                    self._last_pos = None
+                    # Kodi plays other media or nothing: get_cached_status() falls back to the live status.
+                    self._status_snapshot = None
                 self._prev_sample = None
                 self._prebuffered_for = ''
                 self._autoplayed_for = ''
+                if self.http_server:
+                    self.http_server.notify_status_change()
             self._lounge_idle_ticks += 1
             if self._last_lounge_sig is not None and self._lounge_idle_ticks >= LOUNGE_IDLE_TICKS:
                 # YTM4K playback ended or Kodi plays other content: tell connected remotes once.
@@ -553,10 +799,8 @@ class YTMService(object):
         except RuntimeError:
             return
 
-        # Run OSD Next-Track, Prebuffer, Autoplay, and Lounge sync ABOVE the steady() gate
-        # so pauses and seeks still update controllers and large playlists never truncate.
         mode = self.ctrl.playback_mode()
-        state = kodi_bridge.get_playback_state(self.xbmc, self.home, playing_file=playing_file)
+        state = self._build_tick_state(playing_file, pos, total)
         url_track = kodi_bridge.ytm_track_from_url(playing_file)
         current_id = (
             (state.get('video_id') if state.get('is_ytm') else '')
@@ -565,6 +809,9 @@ class YTMService(object):
             or (self.home.getProperty('YTM4K.CurrentTrackId') or '')
         )
         self._sync_active_track_properties(current_id, state, playing_file, ts)
+        with self._lock:
+            self._status_snapshot = dict(state)
+            playlist_rev = self._playlist_rev
 
         stream_key = '%s|%s' % (current_id, playing_file)
         if stream_key != self._loaded_stream:
@@ -583,20 +830,16 @@ class YTMService(object):
                 if cats:
                     self._load_sponsorblock_async(stream_key, vid, cats)
             if self.http_server:
+                self._last_sse_push = ts
                 self.http_server.notify_status_change()
 
         q_idx = state.get('queue_index', 0)
-        next_item = kodi_bridge.get_next_queue_item(self.xbmc, q_idx, playback_mode=mode)
-
-        if next_item:
-            self.home.setProperty('YTM4K.NextTrackAvailable', 'true')
-            self.home.setProperty('YTM4K.NextTrackTitle', str(next_item.get('title') or ''))
-            self.home.setProperty('YTM4K.NextTrackArtist', str(next_item.get('artist') or ''))
-            self.home.setProperty('YTM4K.NextTrackAlbum', str(next_item.get('album') or ''))
-            self.home.setProperty('YTM4K.NextTrackThumb', str(next_item.get('thumbnail') or ''))
-            self.home.setProperty('YTM4K.NextTrackFanart', str(next_item.get('thumbnail') or ''))
-        else:
-            self.home.clearProperty('YTM4K.NextTrackAvailable')
+        next_key = (q_idx, mode, playlist_rev)
+        if next_key != self._cached_next_key:
+            self._cached_next_item = kodi_bridge.get_next_queue_item(self.xbmc, q_idx, playback_mode=mode)
+            self._cached_next_key = next_key
+        next_item = self._cached_next_item
+        self._update_next_track_properties(next_item)
 
         remaining = (total - pos) if total > 0 else 999.0
         if (
@@ -630,6 +873,14 @@ class YTMService(object):
             for recv in self.lounge_receivers.values():
                 if recv.has_senders:
                     recv.notify_local_volume(vol_sig[0], vol_sig[1])
+
+        if (
+            self.http_server is not None
+            and self.http_server.has_sse_clients()
+            and (ts - self._last_sse_push) >= SSE_PLAYING_PUSH_INTERVAL
+        ):
+            self._last_sse_push = ts
+            self.http_server.notify_status_change()
 
         # Gate SponsorBlock skipping and resume-position saves on steady forward progress.
         prev, self._prev_sample = self._prev_sample, pos
@@ -712,6 +963,8 @@ class YTMService(object):
         finally:
             self._stop_event.set()
             self.stop_subsystems()
+            self.store.close()
+            http_pool.close_all()
             self._log('YTM4K background service stopped')
 
 

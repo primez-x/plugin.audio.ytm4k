@@ -9,11 +9,11 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 
 import kodi_bridge
-import lyrics as lyrics_mod
 from models import (
     normalize_playback_mode,
     normalize_track,
@@ -22,10 +22,12 @@ from models import (
 
 
 HOME_TTL = 900
-LIBRARY_TTL = 900
+LIBRARY_TTL = 3600
+LIKED_FULL_RECONCILE_TTL = 24 * 3600
 CHARTS_TTL = 6 * 3600
 CATALOG_TTL = 3600
 AUTH_VERIFY_TTL = 6 * 3600
+AUTH_SUMMARY_CACHE_TTL = 5.0
 AUTH_PROFILE_KV_KEY = 'auth_profile'
 LIKED_COLD_LIMIT = 200
 LIKED_FULL_LIMIT = 5000
@@ -76,6 +78,10 @@ class YTMController(object):
         self._log = log or (lambda msg: None)
         self._lock = threading.RLock()
         self._lib_sync_lock = threading.Lock()
+        self._refreshing_keys = set()
+        self._refresh_lock = threading.Lock()
+        self._last_stream_sig = None
+        self._auth_summary_cache = None  # (cache_key, monotonic_ts, summary_dict)
 
     def playback_mode(self):
         return normalize_playback_mode(self.get_setting('playback_mode', 'audio_only'))
@@ -230,11 +236,12 @@ class YTMController(object):
             return 'builtin_tv'
         return 'none'
 
-    def _quality_label(self, signed_in=False, premium='none'):
+    def _quality_label(self, signed_in=False, premium='none', last_stream=None):
         codec = str(self.get_setting('audio_codec', 'opus') or 'opus').lower()
         mode = self.playback_mode()
         hdr = str(self.get_setting('hdr', 'auto') or 'auto').lower()
-        last_stream = self.store.get_kv('last_audio_stream')
+        if last_stream is None:
+            last_stream = self.store.get_kv('last_audio_stream')
         if not isinstance(last_stream, dict):
             last_stream = {}
         is_premium = signed_in and (premium == 'yes' or last_stream.get('tier') == 'premium_256k')
@@ -250,29 +257,86 @@ class YTMController(object):
         hdr_label = {'auto': 'HDR Auto', 'on': 'HDR On', 'off': 'HDR Off'}.get(hdr, 'HDR Auto')
         return '%s · Video up to 4K60 DASH (%s)' % (audio_part, hdr_label)
 
+    def invalidate_auth_summary(self):
+        self._auth_summary_cache = None
+
+    def cached_premium_status(self):
+        """Return cached auth_profile premium value ('yes', 'no', 'unknown', or '')."""
+        profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
+        if not isinstance(profile, dict):
+            return ''
+        return str(profile.get('premium') or '')
+
     def record_resolved_stream(self, video_id, info):
-        """Persist last resolved audio stream metadata and update Home properties."""
+        """Persist last resolved audio stream metadata and update Home properties on changes."""
         if not isinstance(info, dict):
             return
+        itag = int(info.get('itag') or 0)
+        bitrate = int(info.get('bitrate') or 0)
+        mime = str(info.get('mime') or '')
+        transport = str(info.get('transport') or 'direct')
+        tier = str(info.get('tier') or 'standard')
+        sig = (itag, bitrate, mime, transport, tier)
+        if sig == self._last_stream_sig:
+            return
+        if self._last_stream_sig is None:
+            existing = self.store.get_kv('last_audio_stream')
+            if isinstance(existing, dict):
+                existing_sig = (
+                    int(existing.get('itag') or 0),
+                    int(existing.get('bitrate') or 0),
+                    str(existing.get('mime') or ''),
+                    str(existing.get('transport') or 'direct'),
+                    str(existing.get('tier') or 'standard'),
+                )
+                if existing_sig == sig:
+                    self._last_stream_sig = sig
+                    if self.home_win is not None:
+                        self.home_win.setProperty('YTM4K.StreamItag', str(itag) if itag else '')
+                        self.home_win.setProperty('YTM4K.StreamBitrate', str(bitrate) if bitrate else '')
+                        self.home_win.setProperty('YTM4K.StreamTier', tier)
+                    return
+        self._last_stream_sig = sig
         payload = {
             'video_id': str(video_id or ''),
-            'itag': int(info.get('itag') or 0),
-            'bitrate': int(info.get('bitrate') or 0),
-            'mime': str(info.get('mime') or ''),
-            'transport': str(info.get('transport') or 'direct'),
-            'tier': str(info.get('tier') or 'standard'),
+            'itag': itag,
+            'bitrate': bitrate,
+            'mime': mime,
+            'transport': transport,
+            'tier': tier,
             'updated_at': time.time(),
         }
         self.store.set_kv('last_audio_stream', payload)
+        self.invalidate_auth_summary()
         if self.home_win is not None:
-            self.home_win.setProperty('YTM4K.StreamItag', str(payload['itag']) if payload['itag'] else '')
-            self.home_win.setProperty('YTM4K.StreamBitrate', str(payload['bitrate']) if payload['bitrate'] else '')
-            self.home_win.setProperty('YTM4K.StreamTier', payload['tier'])
+            self.home_win.setProperty('YTM4K.StreamItag', str(itag) if itag else '')
+            self.home_win.setProperty('YTM4K.StreamBitrate', str(bitrate) if bitrate else '')
+            self.home_win.setProperty('YTM4K.StreamTier', tier)
         self.sync_auth_settings()
 
     def get_auth_summary(self, now=None):
         """Build a non-secret summary of sign-in state, credentials, validity, Premium, and quality."""
         signed_in = self._oauth_signed_in(now=now)
+        cache_key = None
+        if now is None:
+            cache_key = (
+                signed_in,
+                getattr(self.store, '_kv_version', 0),
+                getattr(self.store, '_oauth_version', 0),
+                self.get_setting('audio_codec', 'opus'),
+                self.playback_mode(),
+                self.get_setting('hdr', 'auto'),
+                getattr(self.oauth, '_client_id', ''),
+                getattr(self.oauth, '_client_secret', ''),
+            )
+            cached = self._auth_summary_cache
+            if (
+                cached is not None
+                and cached[0] == cache_key
+                and (time.monotonic() - cached[1]) < AUTH_SUMMARY_CACHE_TTL
+            ):
+                return dict(cached[2])
+
         cred_state = self._oauth_credential_state()
         client_mode = self._oauth_client_mode()
         oauth_configured = bool(self.oauth.is_configured())
@@ -356,12 +420,12 @@ class YTMController(object):
                 premium = 'unverified'
                 premium_label = 'Not checked — run Verify sign-in'
 
-        quality_label = self._quality_label(signed_in=signed_in, premium=premium)
         last_stream = self.store.get_kv('last_audio_stream')
         if not isinstance(last_stream, dict):
             last_stream = {}
+        quality_label = self._quality_label(signed_in=signed_in, premium=premium, last_stream=last_stream)
 
-        return {
+        result = {
             'signed_in': signed_in,
             'oauth_configured': oauth_configured,
             'has_credentials': has_credentials,
@@ -383,6 +447,9 @@ class YTMController(object):
             'premium_label': premium_label,
             'quality_label': quality_label,
         }
+        if cache_key is not None:
+            self._auth_summary_cache = (cache_key, time.monotonic(), dict(result))
+        return result
 
     def sync_auth_settings(self, now=None):
         """Write read-only account status indicators to Kodi settings only when values change."""
@@ -633,6 +700,23 @@ class YTMController(object):
 
     # --- Catalog & Dynamic Home ---
 
+    def _record_counterparts(self, tracks):
+        pairs = []
+        for track in tracks or ():
+            if not isinstance(track, dict) or track.get('is_video'):
+                continue
+            vid = track.get('video_id') or ''
+            counterpart = track.get('video_counterpart_id') or ''
+            if valid_video_id(vid) and valid_video_id(counterpart) and vid != counterpart:
+                pairs.append((vid, counterpart))
+        if pairs:
+            batch_fn = getattr(self.store, 'set_music_video_ids', None)
+            if callable(batch_fn):
+                batch_fn(pairs)
+            else:
+                for vid, counterpart in pairs:
+                    self.store.set_music_video_id(vid, counterpart)
+
     def get_quick_picks(self, limit=25):
         cached = self.store.cache_get('home:quick_picks')
         if cached is not None:
@@ -653,17 +737,30 @@ class YTMController(object):
             except Exception as exc:
                 self._log('Quick picks liked seed failed: %s' % exc)
 
-        picks = []
-        seen = set(seeds)
-        for seed_id in seeds:
+        def _fetch_seed(seed_id):
             try:
-                for track in self.client.get_radio(seed_id, limit=12):
-                    vid = track.get('video_id')
-                    if vid and vid not in seen:
-                        seen.add(vid)
-                        picks.append(track)
+                return list(self.client.get_radio(seed_id, limit=12) or [])
             except Exception as exc:
                 self._log('Quick picks radio(%s) failed: %s' % (seed_id, exc))
+                return []
+
+        if len(seeds) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(seeds))) as pool:
+                seed_batches = list(pool.map(_fetch_seed, seeds))
+        elif seeds:
+            seed_batches = [_fetch_seed(seeds[0])]
+        else:
+            seed_batches = []
+
+        picks = []
+        seen = set(seeds)
+        for batch in seed_batches:
+            self._record_counterparts(batch)
+            for track in batch:
+                vid = track.get('video_id')
+                if vid and vid not in seen:
+                    seen.add(vid)
+                    picks.append(track)
 
         if not picks:
             try:
@@ -675,6 +772,27 @@ class YTMController(object):
         if picks:
             self.store.cache_set('home:quick_picks', picks, ttl=HOME_TTL)
         return picks[:limit]
+
+    def get_mood_playlists(self, params):
+        key = 'mood_playlists:%s' % str(params or '')
+        cached = self.store.cache_get(key)
+        if cached is not None:
+            return cached
+        pls = list(self.client.get_mood_playlists(params) or [])
+        if pls:
+            self.store.cache_set(key, pls, ttl=CHARTS_TTL)
+        return pls
+
+    def get_radio(self, video_id, limit=30):
+        key = 'radio:%s' % str(video_id or '')
+        cached = self.store.cache_get(key)
+        if cached is not None:
+            return cached[:limit]
+        tracks = list(self.client.get_radio(video_id, limit=max(30, int(limit))) or [])
+        if tracks:
+            self._record_counterparts(tracks)
+            self.store.cache_set(key, tracks, ttl=HOME_TTL)
+        return tracks[:limit]
 
     def get_home(self):
         listen_again = self.store.get_listen_again(limit=20)
@@ -798,41 +916,141 @@ class YTMController(object):
             'lib:artists', self.client.get_library_artists, limit=limit, now=now,
         )
 
-    def sync_library(self, force=False, now=None):
-        """Sync full signed-in Liked Songs and cloud collections into SQLite cache."""
-        if not self.oauth.is_signed_in():
-            return {}
+    def patch_liked_cache(self, video_id, liked=True, track=None, now=None):
+        """Optimistically patch cached lib:liked after Like/Unlike without re-downloading 5,000 tracks."""
+        if not valid_video_id(str(video_id or '')):
+            return False
+        entry, _ = self.store.cache_get_stale('lib:liked', now=now)
+        if not isinstance(entry, dict) or not isinstance(entry.get('tracks'), list):
+            return False
+        existing = [
+            item for item in entry['tracks']
+            if isinstance(item, dict) and item.get('video_id') != video_id
+        ]
+        if liked:
+            norm = normalize_track(track or {'video_id': video_id, 'title': video_id})
+            if norm is not None:
+                existing.insert(0, norm)
+        updated = dict(entry)
+        updated['tracks'] = existing[:LIKED_FULL_LIMIT]
+        self.store.cache_set('lib:liked', updated, ttl=LIBRARY_TTL, now=now)
+        return True
+
+    def sync_library(self, force=False, keys=None, now=None):
+        """Sync targeted (or all) signed-in library/catalog keys into SQLite cache."""
         if not self._lib_sync_lock.acquire(blocking=False):
             return {}
         counts = {}
+        ts = time.time() if now is None else now
+        all_lib_keys = ('lib:liked', 'lib:playlists', 'lib:albums', 'lib:artists')
+        target_keys = tuple(keys) if keys else all_lib_keys
+        signed_in = self.oauth.is_signed_in()
         try:
-            entry, is_fresh = self.store.cache_get_stale('lib:liked', now=now)
-            need_liked = force or (not is_fresh) or (not isinstance(entry, dict)) or (not entry.get('complete'))
-            if need_liked and callable(getattr(self.client, 'get_liked_songs', None)):
-                try:
-                    raw = self.client.get_liked_songs(limit=LIKED_FULL_LIMIT) or []
-                    norm = [t for t in (normalize_track(x) for x in raw) if t is not None]
-                    self.store.cache_set('lib:liked', {'tracks': norm, 'complete': True}, ttl=LIBRARY_TTL, now=now)
-                    counts['liked'] = len(norm)
-                except Exception as exc:
-                    self._log('Background liked songs sync failed: %s' % exc)
-
-            for key, attr in (
-                ('lib:playlists', 'get_library_playlists'),
-                ('lib:albums', 'get_library_albums'),
-                ('lib:artists', 'get_library_artists'),
-            ):
-                fn = getattr(self.client, attr, None)
-                if not callable(fn):
-                    continue
-                cur, cur_fresh = self.store.cache_get_stale(key, now=now)
-                if force or (not cur_fresh) or (not isinstance(cur, list)):
+            if signed_in and 'lib:liked' in target_keys:
+                entry, is_fresh = self.store.cache_get_stale('lib:liked', now=ts)
+                need_liked = force or (not is_fresh) or (not isinstance(entry, dict)) or (not entry.get('complete'))
+                if need_liked and callable(getattr(self.client, 'get_liked_songs', None)):
                     try:
-                        items = list(fn(limit=LIBRARY_COLLECTION_LIMIT) or [])
-                        self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=now)
-                        counts[key] = len(items)
+                        cached_tracks = entry.get('tracks') if isinstance(entry, dict) and isinstance(entry.get('tracks'), list) else []
+                        full_at = float(entry.get('full_synced_at') or 0.0) if isinstance(entry, dict) else 0.0
+                        use_delta = (
+                            (not force)
+                            and bool(isinstance(entry, dict) and entry.get('complete'))
+                            and bool(cached_tracks)
+                            and full_at > 0.0
+                            and (ts - full_at) < LIKED_FULL_RECONCILE_TTL
+                        )
+                        if use_delta:
+                            known_ids = frozenset(
+                                item['video_id'] for item in cached_tracks
+                                if isinstance(item, dict) and item.get('video_id')
+                            )
+                            try:
+                                raw = self.client.get_liked_songs(limit=LIKED_FULL_LIMIT, stop_ids=known_ids) or []
+                            except TypeError:
+                                raw = self.client.get_liked_songs(limit=LIKED_FULL_LIMIT) or []
+                                use_delta = False
+                        else:
+                            raw = self.client.get_liked_songs(limit=LIKED_FULL_LIMIT) or []
+                        norm = [t for t in (normalize_track(x) for x in raw) if t is not None]
+                        if use_delta:
+                            seen_ids = set(t['video_id'] for t in norm)
+                            merged = list(norm)
+                            for old_track in cached_tracks:
+                                vid = old_track.get('video_id') if isinstance(old_track, dict) else ''
+                                if vid and vid not in seen_ids:
+                                    seen_ids.add(vid)
+                                    merged.append(old_track)
+                                    if len(merged) >= LIKED_FULL_LIMIT:
+                                        break
+                            payload = {'tracks': merged, 'complete': True, 'full_synced_at': full_at}
+                            counts['liked'] = len(merged)
+                        else:
+                            payload = {'tracks': norm, 'complete': True, 'full_synced_at': ts}
+                            counts['liked'] = len(norm)
+                        self.store.cache_set('lib:liked', payload, ttl=LIBRARY_TTL, now=ts)
                     except Exception as exc:
-                        self._log('Background %s sync failed: %s' % (key, exc))
+                        self._log('Background liked songs sync failed: %s' % exc)
+
+            if signed_in:
+                for key, attr in (
+                    ('lib:playlists', 'get_library_playlists'),
+                    ('lib:albums', 'get_library_albums'),
+                    ('lib:artists', 'get_library_artists'),
+                ):
+                    if key not in target_keys:
+                        continue
+                    fn = getattr(self.client, attr, None)
+                    if not callable(fn):
+                        continue
+                    cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                    if force or (not cur_fresh) or (not isinstance(cur, list)):
+                        try:
+                            items = list(fn(limit=LIBRARY_COLLECTION_LIMIT) or [])
+                            self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=ts)
+                            counts[key] = len(items)
+                        except Exception as exc:
+                            self._log('Background %s sync failed: %s' % (key, exc))
+
+            for key in target_keys:
+                if key in all_lib_keys or not isinstance(key, str):
+                    continue
+                if key.startswith('playlist:'):
+                    pid = key[len('playlist:'):]
+                    if pid and not pid.startswith('LOCAL_'):
+                        _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                        if force or not cur_fresh:
+                            try:
+                                data = self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT)
+                                if data and data.get('tracks'):
+                                    self.store.cache_set(key, data, ttl=HOME_TTL, now=ts)
+                                    counts[key] = len(data['tracks'])
+                            except Exception as exc:
+                                self._log('Background %s sync failed: %s' % (key, exc))
+                elif key.startswith('album:'):
+                    bid = key[len('album:'):]
+                    if bid:
+                        _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                        if force or not cur_fresh:
+                            try:
+                                data = self.client.get_album(bid)
+                                if data and data.get('tracks'):
+                                    self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
+                                    counts[key] = len(data['tracks'])
+                            except Exception as exc:
+                                self._log('Background %s sync failed: %s' % (key, exc))
+                elif key.startswith('artist:'):
+                    cid = key[len('artist:'):]
+                    if cid:
+                        _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                        if force or not cur_fresh:
+                            try:
+                                data = self.client.get_artist(cid)
+                                if data:
+                                    self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
+                                    counts[key] = 1
+                            except Exception as exc:
+                                self._log('Background %s sync failed: %s' % (key, exc))
         finally:
             self._lib_sync_lock.release()
         return counts
@@ -858,50 +1076,109 @@ class YTMController(object):
             out['artists'] = artists
         return out
 
-    def get_playlist(self, playlist_id):
+    def _refresh_catalog_async(self, key, fetch_fn, ttl, validator):
+        with self._refresh_lock:
+            if key in self._refreshing_keys:
+                return
+            self._refreshing_keys.add(key)
+
+        def _worker():
+            try:
+                data = fetch_fn()
+                if validator(data):
+                    self.store.cache_set(key, data, ttl=ttl)
+            except Exception as exc:
+                self._log('Background refresh %s failed: %s' % (key, exc))
+            finally:
+                with self._refresh_lock:
+                    self._refreshing_keys.discard(key)
+
+        threading.Thread(target=_worker, name='ytm4k-swr-%s' % key[:24], daemon=True).start()
+
+    def get_playlist_cached(self, playlist_id, now=None):
+        """Return (data, needs_refresh) using stale-while-revalidate for cloud playlists."""
         pid = str(playlist_id or '').strip()
         if not pid:
             raise ValueError('playlist id is required')
         if pid.startswith('LOCAL_'):
             items = self.store.get_local_playlist_items(pid)
             pl = next((p for p in self.store.list_local_playlists() if p['id'] == pid), {'id': pid, 'title': pid})
-            return {'playlist': pl, 'tracks': items}
+            return {'playlist': pl, 'tracks': items}, False
         key = 'playlist:%s' % pid
-        cached = self.store.cache_get(key)
+        cached, is_fresh = self.store.cache_get_stale(key, now=now)
         if cached is not None:
-            return cached
+            return cached, (not is_fresh)
         data = self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT)
         if data and data.get('tracks'):
-            self.store.cache_set(key, data, ttl=HOME_TTL)
+            self.store.cache_set(key, data, ttl=HOME_TTL, now=now)
+        return data, False
+
+    def get_playlist(self, playlist_id):
+        data, needs_refresh = self.get_playlist_cached(playlist_id)
+        if needs_refresh:
+            pid = str(playlist_id or '').strip()
+            self._refresh_catalog_async(
+                'playlist:%s' % pid,
+                lambda: self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT),
+                HOME_TTL,
+                lambda d: bool(d and d.get('tracks')),
+            )
         return data
 
-    def get_album(self, browse_id):
+    def get_album_cached(self, browse_id, now=None):
+        """Return (data, needs_refresh) using stale-while-revalidate for albums."""
         bid = str(browse_id or '').strip()
         if not bid:
             raise ValueError('album id is required')
         key = 'album:%s' % bid
-        cached = self.store.cache_get(key)
+        cached, is_fresh = self.store.cache_get_stale(key, now=now)
         if cached is not None:
-            return cached
+            return cached, (not is_fresh)
         data = self.client.get_album(bid)
         if data and data.get('tracks'):
-            self.store.cache_set(key, data, ttl=CATALOG_TTL)
+            self.store.cache_set(key, data, ttl=CATALOG_TTL, now=now)
+        return data, False
+
+    def get_album(self, browse_id):
+        data, needs_refresh = self.get_album_cached(browse_id)
+        if needs_refresh:
+            bid = str(browse_id or '').strip()
+            self._refresh_catalog_async(
+                'album:%s' % bid,
+                lambda: self.client.get_album(bid),
+                CATALOG_TTL,
+                lambda d: bool(d and d.get('tracks')),
+            )
         return data
 
-    def get_artist(self, channel_id):
+    def get_artist_cached(self, channel_id, now=None):
+        """Return (data, needs_refresh) using stale-while-revalidate for artists."""
         cid = str(channel_id or '').strip()
         if not cid:
             raise ValueError('artist id is required')
         key = 'artist:%s' % cid
-        cached = self.store.cache_get(key)
+        cached, is_fresh = self.store.cache_get_stale(key, now=now)
         if cached is not None:
-            return cached
+            return cached, (not is_fresh)
         data = self.client.get_artist(cid)
         if data:
-            self.store.cache_set(key, data, ttl=CATALOG_TTL)
+            self.store.cache_set(key, data, ttl=CATALOG_TTL, now=now)
+        return data, False
+
+    def get_artist(self, channel_id):
+        data, needs_refresh = self.get_artist_cached(channel_id)
+        if needs_refresh:
+            cid = str(channel_id or '').strip()
+            self._refresh_catalog_async(
+                'artist:%s' % cid,
+                lambda: self.client.get_artist(cid),
+                CATALOG_TTL,
+                lambda d: bool(d),
+            )
         return data
 
     def get_lyrics(self, title='', artist='', album='', duration=0):
+        import lyrics as lyrics_mod
         if not title:
             st = self.get_status()
             title = st.get('title') or ''
@@ -924,6 +1201,8 @@ class YTMController(object):
         except Exception as exc:
             self._log('Track metadata lookup failed: %s' % exc)
             found = {}
+        if found:
+            self._record_counterparts(found.values())
         return [found.get(v) or normalize_track({'video_id': v, 'title': v}) for v in video_ids]
 
     def play_video_id(self, video_id, mode_override=''):
@@ -1076,6 +1355,7 @@ class YTMController(object):
             raise ValueError('No active track to like')
         currently_liked = self.store.is_favorite(vid)
         new_state = not currently_liked
+        track = None
         if new_state:
             track = data.get('track') or {
                 'video_id': vid,
@@ -1093,6 +1373,8 @@ class YTMController(object):
         if self.oauth.is_signed_in():
             try:
                 cloud_synced = bool(self.client.rate_song(vid, 'LIKE' if new_state else 'INDIFFERENT'))
+                if cloud_synced:
+                    self.patch_liked_cache(vid, liked=new_state, track=track)
             except Exception as exc:
                 self._log('OAuth rate_song failed: %s' % exc)
         if self.home_win is not None and st.get('video_id') == vid:

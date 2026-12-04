@@ -8,12 +8,14 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import io
 import json
 import re
 import unicodedata
 import urllib.error
 import urllib.parse
-import urllib.request
+
+import http_pool
 
 
 GET_URL = 'https://lrclib.net/api/get'
@@ -34,9 +36,12 @@ _ARTIST_SPLIT_RE = re.compile(r'\s*(?:,|&|\bfeat\.?|\bft\.?)\s*', re.IGNORECASE)
 
 
 def _default_opener(url, headers, timeout):
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    status, resp_headers, raw = http_pool.request(
+        'GET', url, headers=headers, timeout=timeout, accept_gzip=True,
+    )
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, 'HTTP %d' % status, resp_headers, io.BytesIO(raw))
+    return raw
 
 
 def _result(synced, plain, source):
@@ -62,7 +67,7 @@ def _request(opener, url, params):
         if exc.code in (400, 404):
             return None
         raise
-    return json.loads(raw.decode('utf-8'))
+    return json.loads(raw)
 
 
 def _lyrics(record):

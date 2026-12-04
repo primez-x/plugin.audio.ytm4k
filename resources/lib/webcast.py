@@ -20,10 +20,12 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import selectors
 import socket
 import threading
 import time
@@ -41,6 +43,9 @@ from models import (
 
 MAX_POST_BYTES = 256 * 1024
 SOCKET_TIMEOUT = 30.0
+SERVER_POLL_INTERVAL = 5.0
+SSE_HEARTBEAT_SEC = 12.0
+SSE_CACHE_TTL = 0.5
 # After a DIAL launch the app reports 'running' while the remote joins the Lounge session.
 DIAL_LAUNCH_GRACE = 60.0
 _HOST_RE = re.compile(r'^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?\Z')
@@ -88,8 +93,10 @@ class WebCastServer(object):
         room_name='Kodi YTM4K',
         extra_allowed_hosts=(),
         log=None,
+        get_status=None,
     ):
         self.controller = controller
+        self._get_status = get_status or controller.get_status
         self.web_dir = str(web_dir)
         self.manifest_store = manifest_store
         self.audio_proxy = audio_proxy
@@ -108,6 +115,11 @@ class WebCastServer(object):
         self._stop = threading.Event()
         self._sse_clients = set()
         self._sse_lock = threading.Lock()
+        self._sse_cached_payload = None
+        self._sse_cached_ts = 0.0
+        self._sse_version = 0
+        self._web_cache_lock = threading.Lock()
+        self._web_cache = {}  # filename -> (mtime_ns, size, bytes)
         self._sock_lock = threading.Lock()
         self._active_sockets = set()
         self._worker_threads = set()
@@ -115,7 +127,12 @@ class WebCastServer(object):
         self._server = self._build_server(bind_address, int(port))
         self.port = self._server.server_address[1]
         self._allowed = _allowed_hosts(bind_address, self.port, self._extra_allowed_hosts)
-        self._thread = threading.Thread(target=self._server.serve_forever, name='ytm4k-http', daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={'poll_interval': SERVER_POLL_INTERVAL},
+            name='ytm4k-http',
+            daemon=True,
+        )
         self._thread.start()
 
     def _validate_host(self, raw_host):
@@ -140,6 +157,53 @@ class WebCastServer(object):
         class ReusableThreadingHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
             daemon_threads = True
+
+            def __init__(self, server_address, handler_cls):
+                self._wake_r, self._wake_w = socket.socketpair()
+                self._wake_r.setblocking(False)
+                self._wake_w.setblocking(False)
+                self._shutdown_flag = False
+                self._stopped_event = threading.Event()
+                super(ReusableThreadingHTTPServer, self).__init__(server_address, handler_cls)
+
+            def serve_forever(self, poll_interval=SERVER_POLL_INTERVAL):
+                self._stopped_event.clear()
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(self.socket, selectors.EVENT_READ)
+                        selector.register(self._wake_r, selectors.EVENT_READ)
+                        while not self._shutdown_flag:
+                            ready = selector.select(poll_interval)
+                            if self._shutdown_flag:
+                                break
+                            for key, _events in ready:
+                                if key.fileobj is self.socket:
+                                    self._handle_request_noblock()
+                                else:
+                                    try:
+                                        self._wake_r.recv(64)
+                                    except OSError:
+                                        pass
+                            self.service_actions()
+                finally:
+                    self._shutdown_flag = False
+                    self._stopped_event.set()
+
+            def shutdown(self):
+                self._shutdown_flag = True
+                try:
+                    self._wake_w.send(b'x')
+                except OSError:
+                    pass
+                self._stopped_event.wait()
+
+            def server_close(self):
+                super(ReusableThreadingHTTPServer, self).server_close()
+                for s in (self._wake_r, self._wake_w):
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
 
             def process_request_thread(self, request, client_address):
                 cur = threading.current_thread()
@@ -175,9 +239,13 @@ class WebCastServer(object):
                 if not head_only:
                     self.wfile.write(body)
 
-            def _send_json(self, code, payload):
-                raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-                self._send_bytes(code, 'application/json; charset=utf-8', raw)
+            def _send_json(self, code, payload, allow_gzip=False):
+                raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+                extra = None
+                if allow_gzip and len(raw) >= 1024 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower():
+                    raw = gzip.compress(raw, compresslevel=6)
+                    extra = {'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'}
+                self._send_bytes(code, 'application/json; charset=utf-8', raw, extra_headers=extra)
 
             def _check_host(self):
                 host = outer._validate_host(self.headers.get('Host', ''))
@@ -222,7 +290,7 @@ class WebCastServer(object):
                 if not raw:
                     return {}
                 try:
-                    data = json.loads(raw.decode('utf-8'))
+                    data = json.loads(raw)
                 except (UnicodeDecodeError, ValueError):
                     self.close_connection = True
                     raise ValueError('Invalid JSON payload')
@@ -244,11 +312,24 @@ class WebCastServer(object):
             def _serve_web_file(self, filename, missing_msg, head_only=False):
                 file_path = os.path.join(outer.web_dir, filename)
                 try:
-                    with open(file_path, 'rb') as fh:
-                        body = fh.read()
+                    st = os.stat(file_path)
+                    sig = (st.st_mtime_ns, st.st_size)
                 except OSError:
                     self._send_bytes(404, 'text/plain; charset=utf-8', missing_msg, head_only=head_only)
                     return
+                with outer._web_cache_lock:
+                    cached = outer._web_cache.get(filename)
+                if cached is not None and cached[0] == sig:
+                    body = cached[1]
+                else:
+                    try:
+                        with open(file_path, 'rb') as fh:
+                            body = fh.read()
+                    except OSError:
+                        self._send_bytes(404, 'text/plain; charset=utf-8', missing_msg, head_only=head_only)
+                        return
+                    with outer._web_cache_lock:
+                        outer._web_cache[filename] = (sig, body)
                 self._send_bytes(200, 'text/html; charset=utf-8', body, head_only=head_only)
 
             def _serve_index(self, head_only=False):
@@ -267,14 +348,26 @@ class WebCastServer(object):
                 event_flag = threading.Event()
                 with outer._sse_lock:
                     outer._sse_clients.add(event_flag)
+                last_payload = None
                 try:
+                    payload = outer._get_sse_status_payload()
+                    self.wfile.write(('event: status\ndata: %s\n\n' % payload).encode('utf-8'))
+                    self.wfile.flush()
+                    last_payload = payload
                     while not outer._stop.is_set():
-                        status = outer.controller.get_status()
-                        chunk = ('event: status\ndata: %s\n\n' % json.dumps(status, ensure_ascii=False)).encode('utf-8')
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                        event_flag.wait(timeout=2.0)
+                        woke = event_flag.wait(timeout=SSE_HEARTBEAT_SEC)
                         event_flag.clear()
+                        if outer._stop.is_set():
+                            break
+                        if woke:
+                            payload = outer._get_sse_status_payload()
+                            if payload != last_payload:
+                                self.wfile.write(('event: status\ndata: %s\n\n' % payload).encode('utf-8'))
+                                self.wfile.flush()
+                                last_payload = payload
+                        else:
+                            self.wfile.write(b': keepalive\n\n')
+                            self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
@@ -383,7 +476,7 @@ class WebCastServer(object):
                         filt = qs.get('filter') or None
                         self._send_json(200, outer.controller.search(query, filt))
                     elif path == '/api/library':
-                        self._send_json(200, outer.controller.get_library())
+                        self._send_json(200, outer.controller.get_library(), allow_gzip=True)
                     elif path == '/api/charts':
                         self._send_json(200, outer.controller.get_charts())
                     elif path == '/api/playlist':
@@ -416,11 +509,16 @@ class WebCastServer(object):
                         self._send_json(200, outer.controller.get_setup_status())
                     else:
                         self._send_json(404, {'error': 'Not found'})
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
                 except ValueError as exc:
                     self._send_json(400, {'error': str(exc)})
                 except Exception as exc:
                     outer._log('GET %s error: %s' % (path, exc))
-                    self._send_json(500, {'error': str(exc)})
+                    try:
+                        self._send_json(500, {'error': str(exc)})
+                    except OSError:
+                        self.close_connection = True
 
             def do_POST(self):
                 host = self._check_host()
@@ -582,11 +680,16 @@ class WebCastServer(object):
                         self._send_json(200, result)
                     else:
                         self._send_json(404, {'error': 'Not found'})
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
                 except ValueError as exc:
                     self._send_json(400, {'error': str(exc)})
                 except Exception as exc:
                     outer._log('POST %s error: %s' % (path, exc))
-                    self._send_json(500, {'error': str(exc)})
+                    try:
+                        self._send_json(500, {'error': str(exc)})
+                    except OSError:
+                        self.close_connection = True
 
             def do_DELETE(self):
                 if self._check_host() is None:
@@ -621,8 +724,31 @@ class WebCastServer(object):
                 self._log('DIAL screenId unavailable: %s' % exc)
         return 'running', screen_id
 
+    def has_sse_clients(self):
+        with self._sse_lock:
+            return bool(self._sse_clients)
+
+    def _get_sse_status_payload(self):
+        now = time.monotonic()
+        with self._sse_lock:
+            if (
+                self._sse_cached_payload is not None
+                and (now - self._sse_cached_ts) < SSE_CACHE_TTL
+            ):
+                return self._sse_cached_payload
+            ver = self._sse_version
+        status = self._get_status()
+        payload = json.dumps(status, ensure_ascii=False, separators=(',', ':'))
+        with self._sse_lock:
+            if self._sse_version == ver:
+                self._sse_cached_payload = payload
+                self._sse_cached_ts = time.monotonic()
+        return payload
+
     def notify_status_change(self):
         with self._sse_lock:
+            self._sse_version += 1
+            self._sse_cached_payload = None
             for flag in list(self._sse_clients):
                 flag.set()
 

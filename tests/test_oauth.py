@@ -331,24 +331,20 @@ class DataApiTests(OAuthTestCase):
 class DefaultTransportTests(unittest.TestCase):
     """The default transports turn HTTP errors into OAuth replies or OAuthError."""
 
-    def http_error(self, code, payload):
-        return urllib.error.HTTPError(oauth.TOKEN_URL, code, 'error', {},
-                                      io.BytesIO(json.dumps(payload).encode('utf-8')))
-
     def test_post_form_returns_device_flow_error_body(self):
-        error = self.http_error(428, {'error': 'authorization_pending'})
-        with mock.patch('urllib.request.urlopen', side_effect=error):
+        payload = json.dumps({'error': 'authorization_pending'}).encode('utf-8')
+        with mock.patch('oauth.http_pool.request', return_value=(428, {}, payload)):
             self.assertEqual(oauth._default_post_form(oauth.TOKEN_URL, {'a': 'b'}),
                              {'error': 'authorization_pending'})
 
     def test_post_form_network_error_raises(self):
-        with mock.patch('urllib.request.urlopen', side_effect=urllib.error.URLError('down')):
+        with mock.patch('oauth.http_pool.request', side_effect=OSError('down')):
             with self.assertRaises(OAuthError):
                 oauth._default_post_form(oauth.TOKEN_URL, {'a': 'b'})
 
     def test_get_json_http_error_raises_with_status(self):
-        error = self.http_error(403, {'error': {'code': 403, 'message': 'quotaExceeded'}})
-        with mock.patch('urllib.request.urlopen', side_effect=error):
+        payload = json.dumps({'error': {'code': 403, 'message': 'quotaExceeded'}}).encode('utf-8')
+        with mock.patch('oauth.http_pool.request', return_value=(403, {}, payload)):
             with self.assertRaisesRegex(OAuthError, 'quotaExceeded') as caught:
                 oauth._default_get_json(oauth.DATA_API_BASE + 'playlists', {})
         self.assertEqual(caught.exception.status, 403)

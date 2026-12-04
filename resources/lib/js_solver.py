@@ -15,12 +15,14 @@ import json
 import os
 import platform
 import re
+import selectors
 import shutil
 import subprocess
 import threading
 import time
 import urllib.parse
-import urllib.request
+
+import http_pool
 
 
 TV_PAGE_URL = 'https://www.youtube.com/tv'
@@ -33,6 +35,8 @@ PLAYER_META_TTL = 6 * 3600
 HTTP_TIMEOUT = 20
 PREPROCESS_TIMEOUT = 90
 SOLVE_TIMEOUT = 10
+# Loading the preprocessed player into QuickJS takes far longer than one solve on slow ARM boxes.
+DAEMON_START_TIMEOUT = 25
 
 _JS_URL_RE = re.compile(r'"jsUrl"\s*:\s*"([^"]+)"')
 _CLIENT_VER_RE = re.compile(r'"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"')
@@ -81,9 +85,13 @@ def _arch_subdir():
 
 
 def _default_get(url):
-    req = urllib.request.Request(url, headers={'User-Agent': TV_USER_AGENT})
-    with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        return resp.read().decode('utf-8', 'ignore')
+    status, _resp_headers, raw = http_pool.request(
+        'GET', url, headers={'User-Agent': TV_USER_AGENT},
+        timeout=HTTP_TIMEOUT, accept_gzip=True,
+    )
+    if status >= 400:
+        raise OSError('HTTP %d fetching %s' % (status, url))
+    return raw.decode('utf-8', 'ignore')
 
 
 class YouTubeJsSolver(object):
@@ -103,24 +111,31 @@ class YouTubeJsSolver(object):
 
         self._lock = threading.Lock()
         self._proc = None
+        self._stdout_buf = bytearray()
         self._loaded_player_id = ''
         self._sts = 0
         self._client_version = ''
+        self._meta_loaded_at = 0.0
+        self._test_mode = False
+        self._cached_qjs_path = None
         self._closed = False
 
     def _bundled_qjs_path(self):
+        if self._cached_qjs_path is not None:
+            return self._cached_qjs_path
         sub = _arch_subdir()
-        if not sub:
-            return ''
-        candidate = os.path.join(self.addon_path, 'resources', 'bin', sub, 'qjs')
-        if os.path.isfile(candidate):
-            return candidate
-        # Allow arm-linux static binary fallback on aarch64 if no 64-bit build is bundled.
-        if sub == 'aarch64-linux':
-            fallback = os.path.join(self.addon_path, 'resources', 'bin', 'arm-linux', 'qjs')
-            if os.path.isfile(fallback):
-                return fallback
-        return ''
+        found = ''
+        if sub:
+            candidate = os.path.join(self.addon_path, 'resources', 'bin', sub, 'qjs')
+            if os.path.isfile(candidate):
+                found = candidate
+            elif sub == 'aarch64-linux':
+                # Allow arm-linux static binary fallback on aarch64 if no 64-bit build is bundled.
+                fallback = os.path.join(self.addon_path, 'resources', 'bin', 'arm-linux', 'qjs')
+                if os.path.isfile(fallback):
+                    found = fallback
+        self._cached_qjs_path = found
+        return found
 
     def has_qjs_binary(self):
         return bool(self._bundled_qjs_path())
@@ -154,6 +169,12 @@ class YouTubeJsSolver(object):
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', str(player_id or 'unknown'))
         return os.path.join(self._ejs_dir, 'preprocessed_%s.js' % safe_id)
 
+    def _meta_expired(self, now=None):
+        if self._test_mode:
+            return False
+        ts = time.time() if now is None else now
+        return (not self._meta_loaded_at) or ((ts - self._meta_loaded_at) >= PLAYER_META_TTL)
+
     def _discover_tv_player(self):
         now = time.time()
         if self.store is not None:
@@ -162,6 +183,7 @@ class YouTubeJsSolver(object):
                 if cached.get('player_id') and cached.get('js_url') and cached.get('sts') and cached.get('client_version'):
                     self._sts = int(cached['sts'])
                     self._client_version = str(cached['client_version'])
+                    self._meta_loaded_at = float(cached.get('updated_at') or now)
                     return cached
 
         html = self._fetcher(TV_PAGE_URL)
@@ -198,6 +220,7 @@ class YouTubeJsSolver(object):
         }
         self._sts = sts
         self._client_version = client_version
+        self._meta_loaded_at = now
         if self.store is not None:
             self.store.set_kv('tv_player_meta', meta)
         if not os.path.isfile(pre_path):
@@ -229,7 +252,7 @@ class YouTubeJsSolver(object):
             fh.write('\nObject.assign(globalThis, lib);\n')
             fh.write(core_js)
             fh.write('\nconsole.log(JSON.stringify(jsc(')
-            fh.write(json.dumps(req))
+            fh.write(json.dumps(req, separators=(',', ':')))
             fh.write(')));\n')
         try:
             proc = subprocess.run(
@@ -246,7 +269,7 @@ class YouTubeJsSolver(object):
         if proc.returncode != 0:
             raise SolverError('QuickJS preprocess failed: %s' % proc.stderr.decode('utf-8', 'ignore')[:200])
         try:
-            parsed = json.loads(proc.stdout.decode('utf-8'))
+            parsed = json.loads(proc.stdout)
         except ValueError as exc:
             raise SolverError('Invalid preprocess JSON: %s' % exc) from exc
         preprocessed = parsed.get('preprocessed_player') or ''
@@ -268,12 +291,45 @@ class YouTubeJsSolver(object):
                     pass
         self._log('Preprocessed YouTube TV player %s (%d bytes)' % (player_id, len(preprocessed)))
 
+    def _readline_timeout(self, proc, timeout):
+        """Read one UTF-8 line from proc.stdout within timeout seconds using selectors."""
+        nl = self._stdout_buf.find(b'\n')
+        if nl != -1:
+            line = bytes(self._stdout_buf[:nl + 1])
+            del self._stdout_buf[:nl + 1]
+            return line.decode('utf-8', 'replace')
+        fd = proc.stdout.fileno()
+        deadline = time.monotonic() + float(timeout)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SolverError('QuickJS daemon timed out after %.1fs' % float(timeout))
+                events = sel.select(timeout=remaining)
+                if not events:
+                    raise SolverError('QuickJS daemon timed out after %.1fs' % float(timeout))
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if self._stdout_buf:
+                        line = bytes(self._stdout_buf)
+                        self._stdout_buf.clear()
+                        return line.decode('utf-8', 'replace')
+                    return ''
+                self._stdout_buf.extend(chunk)
+                nl = self._stdout_buf.find(b'\n')
+                if nl != -1:
+                    line = bytes(self._stdout_buf[:nl + 1])
+                    del self._stdout_buf[:nl + 1]
+                    return line.decode('utf-8', 'replace')
+
     def _stop_daemon_locked(self):
         proc = self._proc
         self._proc = None
         self._loaded_player_id = ''
+        self._stdout_buf.clear()
         if proc is not None:
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
                     try:
                         pipe.close()
@@ -304,18 +360,19 @@ class YouTubeJsSolver(object):
             [qjs, '--module', daemon_path, pre_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
         )
-        ready = proc.stdout.readline().strip()
+        try:
+            ready = self._readline_timeout(proc, DAEMON_START_TIMEOUT).strip()
+        except Exception:
+            self._proc = proc
+            self._stop_daemon_locked()
+            raise
         if ready != 'READY':
-            err = proc.stderr.read()[:200] if proc.stderr else ''
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
-            raise SolverError('QuickJS daemon failed to start: %s' % err)
+            self._proc = proc
+            self._stop_daemon_locked()
+            raise SolverError('QuickJS daemon failed to start')
         self._proc = proc
         self._loaded_player_id = player_id
 
@@ -326,18 +383,20 @@ class YouTubeJsSolver(object):
             with open(target, 'w', encoding='utf-8') as fh:
                 fh.write(script_text)
             self._sts = 20788
+            self._test_mode = True
+            self._meta_loaded_at = time.time()
             self._ensure_daemon_locked(player_id)
 
     def get_sts(self):
         with self._lock:
-            if self._sts:
+            if self._sts and not self._meta_expired():
                 return self._sts
             meta = self._discover_tv_player()
             return int(meta.get('sts') or 20788)
 
     def get_client_version(self):
         with self._lock:
-            if self._client_version:
+            if self._client_version and not self._meta_expired():
                 return self._client_version
             meta = self._discover_tv_player()
             return str(meta.get('client_version') or DEFAULT_TV_CLIENT_VERSION)
@@ -368,17 +427,18 @@ class YouTubeJsSolver(object):
         with self._lock:
             if self._closed:
                 raise SolverError('JS solver closed')
-            if not self._loaded_player_id:
+            if not self._loaded_player_id or self._meta_expired():
                 meta = self._discover_tv_player()
                 player_id = meta['player_id']
             else:
                 player_id = self._loaded_player_id
+            wire = (json.dumps(payload, separators=(',', ':')) + '\n').encode('utf-8')
             for attempt in range(2):
                 self._ensure_daemon_locked(player_id)
                 try:
-                    self._proc.stdin.write(json.dumps(payload) + '\n')
+                    self._proc.stdin.write(wire)
                     self._proc.stdin.flush()
-                    raw = self._proc.stdout.readline()
+                    raw = self._readline_timeout(self._proc, SOLVE_TIMEOUT)
                     if not raw:
                         raise SolverError('QuickJS daemon closed unexpectedly')
                     data = json.loads(raw)

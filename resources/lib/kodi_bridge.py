@@ -22,6 +22,12 @@ PLAYLIST_VIDEO = 1
 ADDON_ID = 'plugin.audio.ytm4k'
 PENDING_RESOLVE_PROP = 'YTM4K.PendingResolve'
 PLAY_GEN_PROP = 'YTM4K.PlayGen'
+# Value 'generation|heartbeat' while a background fill appends the rest of a started playlist.
+PLAY_FILL_PROP = 'YTM4K.PlayFill'
+FAST_PLAY_THRESHOLD = 40
+FILL_BATCH = 25
+# A fill heartbeat older than this means the fill thread died; queue appends stop waiting.
+FILL_STALE_SECONDS = 3.0
 _PLAY_LOCK = threading.Lock()
 
 
@@ -132,7 +138,10 @@ def active_ytm_video_id(xbmc_mod, home_win=None):
     playing_file = ''
     try:
         player = xbmc_mod.Player()
-        if getattr(player, 'isPlaying', None) and player.isPlaying():
+        is_playing = getattr(player, 'isPlaying', None)
+        if callable(is_playing):
+            if not is_playing():
+                return ''
             playing_file = player.getPlayingFile() or ''
     except RuntimeError:
         playing_file = ''
@@ -166,7 +175,7 @@ def jsonrpc(xbmc_mod, method, params=None):
     if params is not None:
         payload['params'] = params
     try:
-        raw = xbmc_mod.executeJSONRPC(json.dumps(payload))
+        raw = xbmc_mod.executeJSONRPC(json.dumps(payload, separators=(',', ':')))
         parsed = json.loads(raw) if raw else {}
         return parsed.get('result')
     except Exception:
@@ -208,22 +217,32 @@ def get_volume_state(xbmc_mod):
     return volume, muted
 
 
-def get_playback_state(xbmc_mod, home_win=None, playing_file=None):
-    """Inspect active Kodi player and YTM4K Home properties."""
-    playerid, ptype = get_active_player(xbmc_mod)
-    volume, muted = get_volume_state(xbmc_mod)
-
+def build_playback_state(
+    home_win,
+    playing_file='',
+    playerid=None,
+    ptype='',
+    playing=False,
+    paused=False,
+    position=0.0,
+    duration=0.0,
+    queue_index=0,
+    volume=80,
+    muted=False,
+    item=None,
+):
+    """Assemble normalized playback state from Kodi player properties, item, and Home window."""
     base = {
-        'playing': False,
+        'playing': bool(playing),
         'is_ytm': False,
-        'paused': False,
-        'player_type': ptype,
+        'paused': bool(paused),
+        'player_type': ptype or '',
         'playerid': playerid,
-        'position': 0.0,
-        'duration': 0.0,
-        'queue_index': 0,
-        'volume': volume,
-        'muted': muted,
+        'position': float(position or 0.0),
+        'duration': float(duration or 0.0),
+        'queue_index': int(queue_index or 0),
+        'volume': int(volume),
+        'muted': bool(muted),
         'video_id': home_win.getProperty('YTM4K.CurrentTrackId') if home_win else '',
         'title': home_win.getProperty('YTM4K.CurrentTrackTitle') if home_win else '',
         'artist': home_win.getProperty('YTM4K.CurrentTrackArtist') if home_win else '',
@@ -231,30 +250,10 @@ def get_playback_state(xbmc_mod, home_win=None, playing_file=None):
         'thumbnail': home_win.getProperty('YTM4K.CurrentTrackThumb') if home_win else '',
         'liked': (home_win.getProperty('YTM4K.CurrentTrackLiked') == 'true') if home_win else False,
     }
-    if playerid is None:
+    if not playing:
         return base
 
-    props = jsonrpc(
-        xbmc_mod,
-        'Player.GetProperties',
-        {'playerid': playerid, 'properties': ['speed', 'time', 'totaltime', 'position']},
-    ) or {}
-    item_resp = jsonrpc(
-        xbmc_mod,
-        'Player.GetItem',
-        {'playerid': playerid, 'properties': ['title', 'artist', 'album', 'thumbnail', 'duration', 'file']},
-    ) or {}
-    item = item_resp.get('item') if isinstance(item_resp, dict) else {}
-    if not isinstance(item, dict):
-        item = {}
-
-    speed = props.get('speed', 0) if isinstance(props, dict) else 0
-    base['playing'] = True
-    base['paused'] = (speed == 0)
-    base['position'] = _time_to_seconds(props.get('time')) if isinstance(props, dict) else 0.0
-    base['duration'] = _time_to_seconds(props.get('totaltime')) if isinstance(props, dict) else 0.0
-    base['queue_index'] = int(props.get('position') or 0) if isinstance(props, dict) else 0
-
+    item = item if isinstance(item, dict) else {}
     artists = item.get('artist')
     item_artist = ', '.join(str(a) for a in artists) if isinstance(artists, list) else str(artists or '')
     item_file = str(item.get('file') or '')
@@ -317,6 +316,48 @@ def get_playback_state(xbmc_mod, home_win=None, playing_file=None):
     return base
 
 
+def get_playback_state(xbmc_mod, home_win=None, playing_file=None, volume_state=None):
+    """Inspect active Kodi player and YTM4K Home properties."""
+    playerid, ptype = get_active_player(xbmc_mod)
+    if volume_state is not None:
+        volume, muted = volume_state
+    else:
+        volume, muted = get_volume_state(xbmc_mod)
+
+    if playerid is None:
+        return build_playback_state(
+            home_win, playing_file=playing_file, playerid=None, ptype=ptype,
+            playing=False, volume=volume, muted=muted,
+        )
+
+    props = jsonrpc(
+        xbmc_mod,
+        'Player.GetProperties',
+        {'playerid': playerid, 'properties': ['speed', 'time', 'totaltime', 'position']},
+    ) or {}
+    item_resp = jsonrpc(
+        xbmc_mod,
+        'Player.GetItem',
+        {'playerid': playerid, 'properties': ['title', 'artist', 'album', 'thumbnail', 'duration', 'file']},
+    ) or {}
+    item = item_resp.get('item') if isinstance(item_resp, dict) else {}
+    speed = props.get('speed', 0) if isinstance(props, dict) else 0
+    return build_playback_state(
+        home_win,
+        playing_file=playing_file,
+        playerid=playerid,
+        ptype=ptype,
+        playing=True,
+        paused=(speed == 0),
+        position=_time_to_seconds(props.get('time')) if isinstance(props, dict) else 0.0,
+        duration=_time_to_seconds(props.get('totaltime')) if isinstance(props, dict) else 0.0,
+        queue_index=int(props.get('position') or 0) if isinstance(props, dict) else 0,
+        volume=volume,
+        muted=muted,
+        item=item,
+    )
+
+
 def playlist_id_for_mode(playback_mode):
     return PLAYLIST_VIDEO if playback_mode in ('video_when_available', 'always_video') else PLAYLIST_MUSIC
 
@@ -327,10 +368,21 @@ def _fast_track(track):
     return normalize_track(track)
 
 
+def make_listitem(xbmcgui_mod, label='', label2='', path=''):
+    """Create a Kodi ListItem with offscreen=True, falling back if test stubs omit offscreen."""
+    try:
+        return xbmcgui_mod.ListItem(label=label, label2=label2, path=path, offscreen=True)
+    except TypeError:
+        return xbmcgui_mod.ListItem(label=label, label2=label2, path=path)
+
+
 def track_plugin_url(track, mode_override=''):
     norm = _fast_track(track)
     if norm is None:
         return ''
+    mv_id = norm.get('video_counterpart_id') or ''
+    if mv_id == norm['video_id'] or not valid_video_id(mv_id):
+        mv_id = ''
     return routes.build_url(
         routes.PLUGIN_BASE,
         'play',
@@ -341,6 +393,7 @@ def track_plugin_url(track, mode_override=''):
         duration=norm['duration'] or '',
         thumb=norm['thumbnail'],
         mode=mode_override,
+        mv_id=mv_id,
     )
 
 
@@ -348,7 +401,7 @@ def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=F
     """Build a Kodi ListItem with consistent art and Music or MusicVideo tags."""
     norm = _fast_track(track) or {}
     label = norm.get('title') or 'Unknown Track'
-    li = xbmcgui_mod.ListItem(label=label, label2=norm.get('artist') or '', path=url)
+    li = make_listitem(xbmcgui_mod, label=label, label2=norm.get('artist') or '', path=url)
     art = {}
     if norm.get('thumbnail'):
         art['thumb'] = norm['thumbnail']
@@ -395,12 +448,16 @@ def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=F
 
 
 def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode='audio_only', mode_override=''):
-    """Fast-start playback: clear playlist, add items, start at start_index.
+    """Fast-start playback: clear playlist, add items in list order, start at start_index.
 
     Uses a shared Home window generation token so concurrent invocations across
     Kodi Python interpreters abort stale loops instead of interleaving items.
+    For large lists (> FAST_PLAY_THRESHOLD), adds tracks up to start_index,
+    starts playback at once, and appends the remaining tracks in background
+    batches. The playlist keeps the exact list order, so Previous works and
+    remote queue indexes match.
     """
-    norm_list = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
+    norm_list = [t for t in (_fast_track(x) for x in (tracks or [])) if t is not None]
     if not norm_list:
         return False
     idx = max(0, min(int(start_index), len(norm_list) - 1))
@@ -417,6 +474,22 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
     except Exception:
         home_win = None
 
+    def _stale():
+        return home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen
+
+    def _add_all(playlist, chunk):
+        for track in chunk:
+            if _stale():
+                return False
+            url = track_plugin_url(track, mode_override=mode_override)
+            playlist.add(url, build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video))
+        return True
+
+    if len(norm_list) <= FAST_PLAY_THRESHOLD:
+        head, deferred = norm_list, []
+    else:
+        head, deferred = norm_list[:idx + 1], norm_list[idx + 1:]
+
     with _PLAY_LOCK:
         # Stop an opposite player type cleanly so PAPlayer does not hijack a VideoPlayer DASH item.
         active_pid, active_type = get_active_player(xbmc_mod)
@@ -431,41 +504,76 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
             except Exception:
                 pass
         playlist.clear()
-        for track in norm_list:
-            if home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen:
-                return False
-            url = track_plugin_url(track, mode_override=mode_override)
-            li = build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video)
-            playlist.add(url, li)
-        if home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen:
+
+        if not _add_all(playlist, head) or _stale():
             return False
+        if deferred and home_win is not None:
+            home_win.setProperty(PLAY_FILL_PROP, '%s|%.3f' % (gen, time.time()))
         xbmc_mod.Player().play(playlist, startpos=idx)
+
+    if deferred:
+        def _populate_rest():
+            try:
+                for start in range(0, len(deferred), FILL_BATCH):
+                    with _PLAY_LOCK:
+                        if not _add_all(xbmc_mod.PlayList(pl_id), deferred[start:start + FILL_BATCH]):
+                            return
+                    if home_win is not None:
+                        home_win.setProperty(PLAY_FILL_PROP, '%s|%.3f' % (gen, time.time()))
+            finally:
+                if home_win is not None and (home_win.getProperty(PLAY_FILL_PROP) or '').split('|', 1)[0] == gen:
+                    home_win.clearProperty(PLAY_FILL_PROP)
+
+        threading.Thread(target=_populate_rest, name='ytm4k-queue-fill', daemon=True).start()
     return True
+
+
+def _wait_for_fill(xbmcgui_mod):
+    """Block while a live background fill of the current playlist appends tracks."""
+    try:
+        home_win = xbmcgui_mod.Window(10000)
+    except Exception:
+        return
+    while True:
+        marker = home_win.getProperty(PLAY_FILL_PROP) or ''
+        fill_gen, _, beat = marker.partition('|')
+        if not fill_gen or fill_gen != (home_win.getProperty(PLAY_GEN_PROP) or ''):
+            return
+        try:
+            if time.time() - float(beat) > FILL_STALE_SECONDS:
+                return
+        except ValueError:
+            return
+        time.sleep(0.05)
 
 
 def queue_tracks(xbmc_mod, xbmcgui_mod, tracks, play_next=False, playback_mode='audio_only'):
     """Append or insert tracks next in the active playlist."""
-    norm_list = [t for t in (normalize_track(x) for x in (tracks or [])) if t is not None]
+    norm_list = [t for t in (_fast_track(x) for x in (tracks or [])) if t is not None]
     if not norm_list:
         return 0
     playerid, ptype = get_active_player(xbmc_mod)
     pl_id = PLAYLIST_VIDEO if ptype == 'video' else (
         PLAYLIST_MUSIC if ptype == 'audio' else playlist_id_for_mode(playback_mode)
     )
-    playlist = xbmc_mod.PlayList(pl_id)
     insert_pos = -1
     if play_next and playerid is not None:
         state = get_playback_state(xbmc_mod)
         insert_pos = state['queue_index'] + 1
+    if insert_pos < 0:
+        # An append during a background fill would land between the started list tracks.
+        _wait_for_fill(xbmcgui_mod)
     added = 0
-    for track in norm_list:
-        url = track_plugin_url(track)
-        li = build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True)
-        if play_next and insert_pos >= 0:
-            playlist.add(url, li, index=insert_pos + added)
-        else:
-            playlist.add(url, li)
-        added += 1
+    with _PLAY_LOCK:
+        playlist = xbmc_mod.PlayList(pl_id)
+        for track in norm_list:
+            url = track_plugin_url(track)
+            li = build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True)
+            if insert_pos >= 0:
+                playlist.add(url, li, index=insert_pos + added)
+            else:
+                playlist.add(url, li)
+            added += 1
     return added
 
 

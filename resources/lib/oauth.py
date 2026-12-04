@@ -17,12 +17,12 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
+import http_pool
 from models import normalize_track
 
 
@@ -57,7 +57,7 @@ class OAuthError(Exception):
 
 def _decode(raw):
     try:
-        data = json.loads(raw.decode('utf-8')) if raw else {}
+        data = json.loads(raw) if raw else {}
     except (ValueError, UnicodeDecodeError) as exc:
         raise OAuthError('Invalid JSON response: %s' % exc)
     if not isinstance(data, dict):
@@ -65,26 +65,32 @@ def _decode(raw):
     return data
 
 
-def _default_post_form(url, fields):
-    request = urllib.request.Request(
-        url, data=urllib.parse.urlencode(fields).encode('utf-8'), method='POST',
-        headers={'Content-Type': 'application/x-www-form-urlencoded',
-                 'Accept': 'application/json'})
+def _default_post_form(url, fields, timeout=TIMEOUT):
+    body = urllib.parse.urlencode(fields).encode('utf-8')
+    headers = {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'application/json',
+    }
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return _decode(response.read())
-    except urllib.error.HTTPError as exc:
-        try:
-            return _decode(exc.read())
-        except OAuthError:
-            raise OAuthError('HTTP %d from %s' % (exc.code, url), exc.code)
+        status, _resp_headers, raw = http_pool.request(
+            'POST', url, body=body, headers=headers,
+            timeout=timeout, accept_gzip=True, idempotent=True,
+        )
     except OSError as exc:
         raise OAuthError('Network error: %s' % exc)
+    except Exception as exc:
+        raise OAuthError('Network error: %s' % exc)
+    if status >= 400:
+        try:
+            return _decode(raw)
+        except OAuthError:
+            raise OAuthError('HTTP %d from %s' % (status, url), status)
+    return _decode(raw)
 
 
 def _api_message(raw):
     try:
-        error = json.loads(raw.decode('utf-8')).get('error')
+        error = json.loads(raw).get('error') if raw else None
     except (AttributeError, ValueError, UnicodeDecodeError):
         return ''
     if isinstance(error, dict):
@@ -92,21 +98,26 @@ def _api_message(raw):
     return str(error or '')
 
 
-def _default_get_json(url, headers, method='GET', body=None):
-    headers = dict(headers, Accept='application/json')
+def _default_get_json(url, headers, method='GET', body=None, timeout=TIMEOUT):
+    req_headers = dict(headers, Accept='application/json')
     data = None
     if body is not None:
-        data = json.dumps(body).encode('utf-8')
-        headers['Content-Type'] = 'application/json'
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        data = json.dumps(body, separators=(',', ':')).encode('utf-8')
+        req_headers['Content-Type'] = 'application/json'
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return _decode(response.read())
-    except urllib.error.HTTPError as exc:
-        message = _api_message(exc.read()) or 'HTTP %d' % exc.code
-        raise OAuthError('Data API %s failed: %s' % (method, message), exc.code)
+        status, _resp_headers, raw = http_pool.request(
+            method, url, body=data, headers=req_headers,
+            timeout=timeout, accept_gzip=True,
+            idempotent=(str(method or 'GET').upper() == 'GET'),
+        )
     except OSError as exc:
         raise OAuthError('Network error: %s' % exc)
+    except Exception as exc:
+        raise OAuthError('Network error: %s' % exc)
+    if status >= 400:
+        message = _api_message(raw) or 'HTTP %d' % status
+        raise OAuthError('Data API %s failed: %s' % (method, message), status)
+    return _decode(raw)
 
 
 def _describe(reply):
@@ -271,12 +282,18 @@ class OAuthManager(object):
             'interval': int(reply.get('interval') or 5),
         }
 
-    def poll_device_token(self, device_code, now=None):
+    def poll_device_token(self, device_code, now=None, timeout=None):
         """Poll once; raise OAuthError when the user denies access or the code expires."""
         data = self._credentials()
         fields = self._client_fields(data)
         fields.update({'device_code': device_code, 'grant_type': DEVICE_GRANT})
-        reply = self._post_form(TOKEN_URL, fields)
+        if timeout is not None:
+            try:
+                reply = self._post_form(TOKEN_URL, fields, timeout=timeout)
+            except TypeError:
+                reply = self._post_form(TOKEN_URL, fields)
+        else:
+            reply = self._post_form(TOKEN_URL, fields)
         error = reply.get('error')
         if error == 'authorization_pending':
             return {'status': 'pending'}
@@ -342,31 +359,50 @@ class OAuthManager(object):
     def _durations(self, video_ids, token):
         durations = {}
         unique = list(dict.fromkeys(video_ids))
-        for start in range(0, len(unique), PAGE_SIZE):
-            chunk = unique[start:start + PAGE_SIZE]
-            data = self._api('videos', {'part': 'contentDetails', 'id': ','.join(chunk)}, token)
+        chunks = [unique[start:start + PAGE_SIZE] for start in range(0, len(unique), PAGE_SIZE)]
+        if not chunks:
+            return durations
+
+        def _fetch_chunk(chunk):
+            return self._api('videos', {'part': 'contentDetails', 'id': ','.join(chunk)}, token)
+
+        if len(chunks) == 1:
+            results = [_fetch_chunk(chunks[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+                results = list(pool.map(_fetch_chunk, chunks))
+
+        for data in results:
             for video in data.get('items') or []:
                 if isinstance(video, dict) and video.get('id'):
                     durations[video['id']] = (video.get('contentDetails') or {}).get('duration') or 0
         return durations
 
-    def get_playlist_items_data_api(self, playlist_id, limit=200, access_token=None):
+    def get_playlist_items_data_api(self, playlist_id, limit=200, access_token=None, stop_ids=None):
         token = access_token or self.get_access_token()
         if not token:
             raise OAuthError('Not signed in', 401)
         entries = []
         page_token = ''
         seen_tokens = set()
+        known = stop_ids if isinstance(stop_ids, (set, frozenset)) else (set(stop_ids) if stop_ids else None)
         while len(entries) < limit:
             params = {'part': 'snippet,contentDetails,status', 'playlistId': playlist_id,
                       'maxResults': PAGE_SIZE}
             if page_token:
                 params['pageToken'] = page_token
             data = self._api('playlistItems', params, token)
+            page_count = 0
+            page_new = 0
             for entry in data.get('items') or []:
                 raw = _playlist_entry(entry)
                 if raw and raw['video_id']:
                     entries.append(raw)
+                    page_count += 1
+                    if known is not None and raw['video_id'] not in known:
+                        page_new += 1
+            if known is not None and page_count > 0 and page_new == 0:
+                break
             page_token = data.get('nextPageToken') or ''
             if not page_token or page_token in seen_tokens:
                 break
@@ -381,8 +417,8 @@ class OAuthManager(object):
                 tracks.append(track)
         return tracks
 
-    def get_liked_songs(self, limit=100, access_token=None):
-        return self.get_playlist_items_data_api('LM', limit=limit, access_token=access_token)
+    def get_liked_songs(self, limit=100, access_token=None, stop_ids=None):
+        return self.get_playlist_items_data_api('LM', limit=limit, access_token=access_token, stop_ids=stop_ids)
 
     def create_playlist(self, title, description='', privacy='PRIVATE', access_token=None):
         cleaned = str(title or '').strip()

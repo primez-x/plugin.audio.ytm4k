@@ -14,7 +14,8 @@
       bytes gets them at once, and the rest streams from upstream.
 
     Memory stays bounded: at most max_cache_tracks tracks (least recently
-    used first out), and at most prebuffer_bytes of audio per track.
+    used first out), at most max_cache_bytes total cached audio bytes, and
+    SABR prebuffering pauses until active playback signals demand.
 
     Pure standard-library Python; zero Kodi imports.
 
@@ -29,10 +30,12 @@ import time
 import urllib.error
 import urllib.request
 
+import http_pool
 import sabr
 
 UPSTREAM_TIMEOUT = 15
 CHUNK_BYTES = 64 * 1024
+DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024
 # googlevideo answers 403 (or 410) when the signed URL expired.
 EXPIRED_CODES = (403, 410)
 
@@ -59,7 +62,8 @@ _FAILURES = (ProxyError,) + _READ_ERRORS
 
 
 def _default_open(request):
-    return urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
+    headers = dict(request.header_items())
+    return http_pool.open_stream('GET', request.full_url, headers=headers, timeout=UPSTREAM_TIMEOUT)
 
 
 def parse_range(header):
@@ -161,7 +165,7 @@ def _status(response):
 
 
 class _Track(object):
-    """The cached state of one video: the resolved stream, the size, and the head bytes."""
+    """The cached state of one video: the resolved stream, the size, and one audio buffer."""
 
     def __init__(self, video_id):
         self.video_id = video_id
@@ -175,11 +179,13 @@ class _Track(object):
         self.cancel = threading.Event()
         self.worker = None
         self.sabr_cond = threading.Condition()
+        self.sabr_demand = threading.Event()
         self.sabr_buf = None
         self.sabr_started = False
         self.sabr_done = False
         self.sabr_error = None
         self.sabr_worker = None
+        self.readers = 0  # open Kodi requests; guarded by AudioProxyManager._lock
 
 
 class AudioProxyManager(object):
@@ -187,13 +193,19 @@ class AudioProxyManager(object):
 
     def __init__(self, resolver, prebuffer_bytes=512 * 1024, max_cache_tracks=3, url_ttl=1800,
                  upstream_opener=None, clock=time.monotonic, fallback_resolver=None,
-                 sabr_fetcher=None, on_stream_resolved=None):
+                 sabr_fetcher=None, on_stream_resolved=None,
+                 max_cache_bytes=DEFAULT_MAX_CACHE_BYTES, sabr_prebuffer_bytes=None):
         self._resolver = resolver
         self._fallback_resolver = fallback_resolver
         self._sabr_fetcher = sabr_fetcher or sabr.fetch_sabr_audio
         self._on_stream_resolved = on_stream_resolved
         self.prebuffer_bytes = max(0, int(prebuffer_bytes))
+        if sabr_prebuffer_bytes is not None:
+            self.sabr_prebuffer_bytes = max(0, int(sabr_prebuffer_bytes))
+        else:
+            self.sabr_prebuffer_bytes = min(self.prebuffer_bytes, 1024 * 1024)
         self.max_cache_tracks = max(1, int(max_cache_tracks))
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
         self.url_ttl = url_ttl
         self._opener = upstream_opener or _default_open
         self._clock = clock
@@ -201,10 +213,12 @@ class AudioProxyManager(object):
         self._tracks = collections.OrderedDict()
         self._responses = {}  # open upstream response -> owning track (prebuffer) or None
         self._closed = threading.Event()
+        self._playing_id = None  # video of the latest Kodi GET; guarded by _lock
 
     # Cache
 
-    def _track(self, video_id):
+    def _track(self, video_id, reader=False, playing=False):
+        """Return the cached track; reader=True counts one open Kodi request until _leave()."""
         with self._lock:
             if self._closed.is_set():
                 raise ProxyError('proxy closed')
@@ -212,16 +226,34 @@ class AudioProxyManager(object):
             if track is None:
                 track = self._tracks[video_id] = _Track(video_id)
             self._tracks.move_to_end(video_id)
+            if reader:
+                track.readers += 1
+            if playing:
+                self._playing_id = video_id
             evicted = []
-            while len(self._tracks) > self.max_cache_tracks:
-                evicted.append(self._tracks.popitem(last=False)[1])
-        self._abort(evicted)
+            for vid in list(self._tracks.keys()):
+                if len(self._tracks) <= self.max_cache_tracks:
+                    break
+                if self._evictable(self._tracks[vid], keep_video_id=video_id):
+                    evicted.append(self._tracks.pop(vid))
+        if evicted:
+            self._abort(evicted)
         return track
 
+    def _leave(self, track):
+        with self._lock:
+            track.readers -= 1
+
+    def _evictable(self, track, keep_video_id=None):
+        """Return False for a track that Kodi reads or plays now; call with _lock held."""
+        return (track.readers == 0 and track.video_id != keep_video_id
+                and track.video_id != self._playing_id)
+
     def _abort(self, tracks):
-        """Stop the prebuffer downloads of tracks that left the cache."""
+        """Stop the prebuffer and SABR downloads of tracks that left the cache."""
         for track in tracks:
             track.cancel.set()
+            track.sabr_demand.set()
             with track.sabr_cond:
                 track.sabr_cond.notify_all()
         with self._lock:
@@ -230,10 +262,35 @@ class AudioProxyManager(object):
         for response in responses:
             self._release(response)
 
+    def _track_bytes(self, track):
+        """Return buffered byte count for one track without double counting."""
+        with track.sabr_cond:
+            if track.head is not None:
+                return len(track.head)
+            if track.sabr_buf is not None:
+                return len(track.sabr_buf)
+            return 0
+
     def cached_bytes(self):
-        """The number of prebuffered audio bytes held in memory."""
+        """The number of prebuffered and active SABR audio bytes held in memory."""
         with self._lock:
-            return sum(len(track.head or b'') for track in self._tracks.values())
+            tracks = list(self._tracks.values())
+        return sum(self._track_bytes(track) for track in tracks)
+
+    def _enforce_budget(self, keep_video_id=None):
+        """Evict oldest LRU tracks while total cached audio bytes exceed max_cache_bytes."""
+        if not self.max_cache_bytes:
+            return
+        while self.cached_bytes() > self.max_cache_bytes:
+            evicted = None
+            with self._lock:
+                for vid, track in list(self._tracks.items()):
+                    if self._evictable(track, keep_video_id):
+                        evicted = self._tracks.pop(vid)
+                        break
+            if evicted is None:
+                break
+            self._abort([evicted])
 
     def invalidate(self, video_id=None):
         """Forget one video (or all): the resolved URL, the size, and the head bytes.
@@ -259,6 +316,7 @@ class AudioProxyManager(object):
             responses = list(self._responses)
         for track in tracks:
             track.cancel.set()
+            track.sabr_demand.set()
             with track.sabr_cond:
                 track.sabr_cond.notify_all()
         for response in responses:
@@ -312,14 +370,28 @@ class AudioProxyManager(object):
         self._notify_resolved(track.video_id, fallback)
         return False
 
-    def _run_sabr_producer(self, track, info):
+    def _run_sabr_producer(self, track, info, pause_after_bytes=0):
         def _on_chunk(chunk):
             if not chunk:
                 return
             with track.sabr_cond:
+                if track.sabr_buf is None:
+                    return
                 track.sabr_buf.extend(chunk)
+                cur_len = len(track.sabr_buf)
                 track.sabr_cond.notify_all()
+                # Prebuffer pauses once the initial window fills until playback demands more.
+                while (
+                    pause_after_bytes > 0
+                    and cur_len >= pause_after_bytes
+                    and not track.sabr_demand.is_set()
+                    and not track.cancel.is_set()
+                    and not self._closed.is_set()
+                ):
+                    track.sabr_cond.wait(timeout=0.5)
+            self._enforce_budget(keep_video_id=track.video_id)
 
+        audio_bytes = b''
         try:
             try:
                 audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel, on_chunk=_on_chunk)
@@ -327,30 +399,41 @@ class AudioProxyManager(object):
                 audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel)
                 if audio_bytes:
                     with track.sabr_cond:
-                        if not track.sabr_buf:
+                        if track.sabr_buf is not None and not track.sabr_buf:
                             track.sabr_buf.extend(audio_bytes)
                             track.sabr_cond.notify_all()
         except Exception as exc:
             with track.sabr_cond:
+                # Keep sabr_buf: an active Kodi reader drains the downloaded bytes before the stream ends.
                 track.sabr_error = exc
                 track.sabr_done = True
                 track.sabr_cond.notify_all()
             return
 
+        # Transfer the single bytearray directly to track.head with zero full-track copy.
+        finalized = False
         with track.sabr_cond:
-            final_bytes = bytes(track.sabr_buf) if track.sabr_buf else bytes(audio_bytes or b'')
-            if not track.sabr_buf and final_bytes:
-                track.sabr_buf.extend(final_bytes)
+            buf = track.sabr_buf
+            if (buf is None or len(buf) == 0) and audio_bytes:
+                buf = audio_bytes if isinstance(audio_bytes, bytearray) else bytearray(audio_bytes)
+            track.sabr_buf = None
             track.sabr_done = True
+            if not track.cancel.is_set() and not self._closed.is_set() and buf:
+                with self._lock:
+                    track.head = buf
+                    track.size = len(buf)
+                finalized = True
             track.sabr_cond.notify_all()
-        if not track.cancel.is_set() and not self._closed.is_set() and final_bytes:
-            with self._lock:
-                track.head = final_bytes
-                track.size = len(final_bytes)
+        if finalized:
+            self._enforce_budget(keep_video_id=track.video_id)
             self._notify_resolved(track.video_id, info)
 
-    def _ensure_sabr_ready(self, track):
+    def _ensure_sabr_ready(self, track, demand=True):
         """Prepare a SABR track; stream progressively when content_length is known."""
+        if demand:
+            track.sabr_demand.set()
+            with track.sabr_cond:
+                track.sabr_cond.notify_all()
         with self._lock:
             if track.head is not None and track.size is not None and len(track.head) == track.size:
                 return 'cached'
@@ -360,9 +443,12 @@ class AudioProxyManager(object):
 
         content_length = int(info.get('content_length') or 0)
         if content_length <= 0:
+            if not demand:
+                return 'streaming'
             loaded = self._ensure_sabr_loaded(track)
             return 'cached' if loaded else 'direct'
 
+        pause_limit = self.sabr_prebuffer_bytes if self.sabr_prebuffer_bytes > 0 else 0
         with track.sabr_cond:
             if not track.sabr_started:
                 track.sabr_started = True
@@ -371,7 +457,7 @@ class AudioProxyManager(object):
                 track.sabr_error = None
                 worker = threading.Thread(
                     target=self._run_sabr_producer,
-                    args=(track, info),
+                    args=(track, info, pause_limit),
                     name='ytm4k-sabr-%s' % track.video_id,
                     daemon=True,
                 )
@@ -379,23 +465,26 @@ class AudioProxyManager(object):
                 worker.start()
 
             while (
-                len(track.sabr_buf) == 0
+                (track.sabr_buf is None or len(track.sabr_buf) == 0)
+                and track.head is None
                 and not track.sabr_done
                 and not track.cancel.is_set()
                 and not self._closed.is_set()
             ):
                 track.sabr_cond.wait(timeout=0.5)
 
-            has_bytes = len(track.sabr_buf) > 0
+            has_bytes = bool((track.sabr_buf is not None and len(track.sabr_buf) > 0) or track.head)
             err = track.sabr_error
-            done = track.sabr_done
+            failed = track.sabr_done and (err is not None or not has_bytes)
             stopped = track.cancel.is_set() or self._closed.is_set()
-            if not has_bytes and done:
+            if failed:
+                # Drop the failed download; a draining reader holds a separate reference to the bytes.
                 track.sabr_started = False
+                track.sabr_buf = None
 
         if stopped:
             raise ProxyError('download stopped')
-        if not has_bytes:
+        if failed:
             self._fallback_from_sabr(track, err or sabr.SabrError('SABR returned no data'))
             return 'direct'
 
@@ -427,6 +516,7 @@ class AudioProxyManager(object):
                     raise ProxyError('download stopped')
                 track.head = audio_bytes
                 track.size = len(audio_bytes)
+            self._enforce_budget(keep_video_id=track.video_id)
             self._notify_resolved(track.video_id, info)
             return True
 
@@ -544,7 +634,7 @@ class AudioProxyManager(object):
         try:
             info = self._resolve(track)
             if info['transport'] == 'sabr':
-                if self._ensure_sabr_ready(track) in ('cached', 'streaming'):
+                if self._ensure_sabr_ready(track, demand=False) in ('cached', 'streaming'):
                     return
             response, total = self._open(track, 0, self.prebuffer_bytes - 1, owner=track)
             wanted = min(total, self.prebuffer_bytes)
@@ -562,6 +652,7 @@ class AudioProxyManager(object):
             with self._lock:
                 if chunks and not track.cancel.is_set():
                     track.head = b''.join(chunks)
+            self._enforce_budget(keep_video_id=track.video_id)
         except _FAILURES:
             pass  # Only an optimization: the request itself opens upstream.
         finally:
@@ -582,17 +673,25 @@ class AudioProxyManager(object):
         if not isinstance(video_id, str) or not _VIDEO_ID.fullmatch(video_id):
             handler.send_error(404)
             return
+        is_get = handler.command == 'GET'
         try:
-            track = self._track(video_id)
+            track = self._track(video_id, reader=True, playing=is_get)
         except ProxyError:
             handler.send_error(503)
             return
-        track.ready.wait(UPSTREAM_TIMEOUT)  # Let a running prebuffer finish first.
-        spec = parse_range(handler.headers.get('Range'))
         try:
-            self._serve(handler, track, spec)
-        except OSError:
-            handler.close_connection = True  # Kodi closed the connection.
+            if is_get:
+                track.sabr_demand.set()
+                with track.sabr_cond:
+                    track.sabr_cond.notify_all()
+            track.ready.wait(UPSTREAM_TIMEOUT)  # Let a running prebuffer finish first.
+            spec = parse_range(handler.headers.get('Range'))
+            try:
+                self._serve(handler, track, spec)
+            except OSError:
+                handler.close_connection = True  # Kodi closed the connection.
+        finally:
+            self._leave(track)
 
     def _serve(self, handler, track, spec):
         for attempt in range(2):
@@ -618,30 +717,48 @@ class AudioProxyManager(object):
                 self._copy_sabr_stream(handler, track, start, end)
                 return
             if response is None:
-                handler.wfile.write(head[start:min(end + 1, len(head))])
+                head_end = min(end + 1, len(head))
+                pos = start
+                mv = memoryview(head)
+                try:
+                    while pos < head_end:
+                        stop = min(head_end, pos + CHUNK_BYTES)
+                        handler.wfile.write(mv[pos:stop].tobytes())
+                        pos = stop
+                finally:
+                    mv.release()
                 start = len(head)
             self._copy(handler, track, start, end, response)
         except ProxyError:
             handler.close_connection = True  # The headers are out: end the body short.
 
     def _copy_sabr_stream(self, handler, track, start, end):
-        """Stream bytes progressively from track.sabr_buf as SABR chunks arrive."""
+        """Stream bytes progressively from track SABR buffer as chunks arrive."""
+        track.sabr_demand.set()
+        with track.sabr_cond:
+            track.sabr_cond.notify_all()
         offset = start
+        buf = None
         while offset <= end:
             with track.sabr_cond:
-                while (
-                    offset >= len(track.sabr_buf)
-                    and not track.sabr_done
-                    and not track.cancel.is_set()
-                    and not self._closed.is_set()
-                ):
+                while True:
+                    # Hold a separate reference: a failed download drops track.sabr_buf, and this reader drains the bytes.
+                    current = track.sabr_buf if track.sabr_buf is not None else track.head
+                    if current is not None:
+                        buf = current
+                    avail = len(buf) if buf is not None else 0
+                    if offset < avail or track.sabr_done or track.cancel.is_set() or self._closed.is_set():
+                        break
                     track.sabr_cond.wait(timeout=0.5)
                 if self._closed.is_set() or track.cancel.is_set():
                     raise ProxyError('download stopped')
-                avail = len(track.sabr_buf)
                 if offset < avail:
-                    stop = min(avail, end + 1)
-                    chunk = bytes(track.sabr_buf[offset:stop])
+                    stop = min(avail, offset + CHUNK_BYTES, end + 1)
+                    mv = memoryview(buf)
+                    try:
+                        chunk = mv[offset:stop].tobytes()
+                    finally:
+                        mv.release()
                 else:
                     chunk = b''
             if not chunk:
@@ -662,9 +779,12 @@ class AudioProxyManager(object):
         if info is None or info.get('transport') == 'sabr':
             resolved = self._resolve(track)
             if resolved.get('transport') == 'sabr':
-                sabr_state = self._ensure_sabr_ready(track)
+                sabr_state = self._ensure_sabr_ready(track, demand=(method == 'GET'))
                 with self._lock:
                     size, head = track.size, track.head
+        if size is None and method == 'HEAD' and sabr_state == 'streaming':
+            # The SABR length stays unknown until the download completes, and sabr_url takes no ranged GET.
+            return 0, None, None, None, None
         if size is None and (method == 'HEAD' or (spec and spec[0] is None)):
             size = self._size(track)
         if size is not None:
@@ -695,6 +815,13 @@ class AudioProxyManager(object):
 
     @staticmethod
     def _send_headers(handler, track, partial, start, end, size):
+        if size is None:
+            # HEAD of a SABR stream with an unknown length: no Content-Length or Content-Range.
+            handler.send_response(200)
+            handler.send_header('Content-Type', track.info['mime'])
+            handler.send_header('Accept-Ranges', 'bytes')
+            handler.end_headers()
+            return
         handler.send_response(206 if partial else 200)
         handler.send_header('Content-Type', track.info['mime'])
         handler.send_header('Accept-Ranges', 'bytes')

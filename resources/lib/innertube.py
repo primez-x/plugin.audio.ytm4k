@@ -19,14 +19,15 @@
 """
 
 from concurrent.futures import ThreadPoolExecutor
-import gzip
+import io
 import json
 import re
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
-import urllib.request
 
+import http_pool
 import models
 from oauth import OAuthError
 
@@ -170,17 +171,26 @@ _TILE_KINDS = {
 _LABELS = frozenset(('song', 'video', 'album', 'single', 'ep', 'artist', 'playlist',
                      'episode', 'podcast', 'profile', 'station', 'audiobook'))
 
-_ITEM_KEYS = ('musicResponsiveListItemRenderer', 'musicTwoRowItemRenderer',
-              'playlistPanelVideoWrapperRenderer', 'playlistPanelVideoRenderer', 'tileRenderer')
-_HEADER_KEYS = ('musicResponsiveHeaderRenderer', 'musicDetailHeaderRenderer',
-                'musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer')
-_SEARCH_SHELVES = ('musicShelfRenderer', 'musicShelfContinuation',
-                   'musicCardShelfRenderer', 'itemSectionRenderer')
+_ITEM_KEYS = frozenset(('musicResponsiveListItemRenderer', 'musicTwoRowItemRenderer',
+                        'playlistPanelVideoWrapperRenderer', 'playlistPanelVideoRenderer', 'tileRenderer'))
+_HEADER_KEYS = frozenset(('musicResponsiveHeaderRenderer', 'musicDetailHeaderRenderer',
+                          'musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer'))
+_SEARCH_SHELVES = frozenset(('musicShelfRenderer', 'musicShelfContinuation',
+                             'musicCardShelfRenderer', 'itemSectionRenderer'))
 # Playlist suggestions load through the section list continuation, which is never followed.
-_PLAYLIST_SHELVES = ('musicPlaylistShelfRenderer', 'musicPlaylistShelfContinuation',
-                     'musicShelfRenderer', 'musicShelfContinuation')
-_ALBUM_SHELVES = ('musicShelfRenderer',)
-_RADIO_SHELVES = ('playlistPanelRenderer', 'playlistPanelContinuation')
+_PLAYLIST_SHELVES = frozenset(('musicPlaylistShelfRenderer', 'musicPlaylistShelfContinuation',
+                               'musicShelfRenderer', 'musicShelfContinuation'))
+_ALBUM_SHELVES = frozenset(('musicShelfRenderer',))
+_RADIO_SHELVES = frozenset(('playlistPanelRenderer', 'playlistPanelContinuation'))
+_CONT_KEYS = frozenset(('nextContinuationData', 'nextRadioContinuationData', 'continuationCommand'))
+_CARD_SHELF_KEYS = frozenset(('musicCardShelfRenderer',))
+_CAROUSEL_KEYS = frozenset(('musicCarouselShelfRenderer',))
+_NAV_BTN_KEYS = frozenset(('musicNavigationButtonRenderer',))
+_ACTIVE_ACCT_KEYS = frozenset(('activeAccountHeaderRenderer',))
+_ACCT_ITEM_KEYS = frozenset(('accountItemRenderer',))
+_PREMIUM_NODE_KEYS = frozenset(('compactLinkRenderer', 'menuNavigationItemRenderer',
+                                'menuServiceItemRenderer', 'metadataBadgeRenderer', 'badgeRenderer'))
+_MATCH_SENTINEL = object()
 
 _DURATION_RE = re.compile(r'^\d{1,3}(?::\d{2}){1,2}$')
 _YEAR_RE = re.compile(r'^(?:19|20)\d{2}$')
@@ -206,19 +216,20 @@ class InnertubeError(Exception):
     pass
 
 
-def _default_opener(url, data, headers, timeout):
+def _default_opener(url, data, headers, timeout, idempotent=True):
     req_headers = dict(headers)
     req_headers.setdefault('Accept-Encoding', 'gzip')
     ua = req_headers.get('User-Agent') or ''
     if ua == TV_USER_AGENT:
         # Google Front End compresses TVHTML5 browse JSON (3.8 MB -> ~100 KB) when UA advertises gzip.
         req_headers['User-Agent'] = ua + ' (gzip)'
-    request = urllib.request.Request(url, data=data, headers=req_headers, method='POST')
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
-        if (response.headers.get('Content-Encoding') or '').lower() == 'gzip':
-            return gzip.decompress(raw)
-        return raw
+    status, resp_headers, raw = http_pool.request(
+        'POST', url, body=data, headers=req_headers,
+        timeout=timeout, accept_gzip=True, idempotent=idempotent,
+    )
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, 'HTTP %d' % status, resp_headers, io.BytesIO(raw))
+    return raw
 
 
 # --- Untrusted JSON helpers ---
@@ -261,33 +272,73 @@ def _get(obj, *path):
 
 def _find(obj, keys):
     """Yield (key, dict) under any of keys in document order; matches are not searched."""
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            if key in keys and isinstance(value, dict):
-                yield key, value
-            else:
-                yield from _find(value, keys)
-    elif isinstance(obj, list):
-        for entry in obj:
-            yield from _find(entry, keys)
+    key_set = keys if isinstance(keys, frozenset) else frozenset(keys)
+    stack = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            items = list(node.items())
+            for key, value in reversed(items):
+                if key in key_set and isinstance(value, dict):
+                    stack.append((_MATCH_SENTINEL, key, value))
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for entry in reversed(node):
+                if isinstance(entry, (dict, list)):
+                    stack.append(entry)
+        elif isinstance(node, tuple) and len(node) == 3 and node[0] is _MATCH_SENTINEL:
+            yield node[1], node[2]
 
 
 def _first(obj, key):
     """Return the first non-empty dict or list stored under key, else None."""
-    if isinstance(obj, dict):
-        value = obj.get(key)
-        if isinstance(value, (dict, list)) and value:
-            return value
-        for value in obj.values():
-            found = _first(value, key)
-            if found is not None:
-                return found
-    elif isinstance(obj, list):
-        for entry in obj:
-            found = _first(entry, key)
-            if found is not None:
-                return found
+    stack = [obj]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            value = node.get(key)
+            if isinstance(value, (dict, list)) and value:
+                return value
+            values = list(node.values())
+            for child in reversed(values):
+                if isinstance(child, (dict, list)):
+                    stack.append(child)
+        elif isinstance(node, list):
+            for entry in reversed(node):
+                if isinstance(entry, (dict, list)):
+                    stack.append(entry)
     return None
+
+
+def _find_album_playlist_id(data):
+    """Locate an album OLAK5uy_* playlist ID directly in parsed JSON without re-serializing."""
+    direct = _play_playlist_id(data)
+    if direct.startswith('OLAK5uy_'):
+        return direct
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            values = list(node.values())
+            for val in reversed(values):
+                if isinstance(val, str):
+                    if 'OLAK5uy_' in val:
+                        match = _ALBUM_PLAYLIST_RE.search(val)
+                        if match:
+                            return match.group(0)
+                elif isinstance(val, (dict, list)):
+                    stack.append(val)
+        elif isinstance(node, list):
+            for entry in reversed(node):
+                if isinstance(entry, str):
+                    if 'OLAK5uy_' in entry:
+                        match = _ALBUM_PLAYLIST_RE.search(entry)
+                        if match:
+                            return match.group(0)
+                elif isinstance(entry, (dict, list)):
+                    stack.append(entry)
+    return ''
 
 
 def _runs(node):
@@ -565,7 +616,8 @@ def _items(data, shelf_keys=None):
     if shelf_keys is None:
         roots = [data]
     else:
-        roots = [node for _, node in _find(data, tuple(shelf_keys) + ('appendContinuationItemsAction',))]
+        wanted = shelf_keys | {'appendContinuationItemsAction'} if isinstance(shelf_keys, frozenset) else frozenset(shelf_keys) | {'appendContinuationItemsAction'}
+        roots = [node for _, node in _find(data, wanted)]
     items = []
     for root in roots:
         for key, renderer in _find(root, _ITEM_KEYS):
@@ -578,13 +630,13 @@ def _items(data, shelf_keys=None):
 def _next_token(data, shelf_keys=None):
     """Return (token, legacy) for the next page of the given shelves."""
     if shelf_keys is None:
-        for key, node in _find(data, ('nextContinuationData', 'nextRadioContinuationData',
-                                      'continuationCommand')):
+        for key, node in _find(data, _CONT_KEYS):
             token = _str(node.get('continuation') or node.get('token'))
             if token:
                 return token, key != 'continuationCommand'
         return '', False
-    for _, shelf in _find(data, tuple(shelf_keys) + ('appendContinuationItemsAction',)):
+    wanted = shelf_keys | {'appendContinuationItemsAction'} if isinstance(shelf_keys, frozenset) else frozenset(shelf_keys) | {'appendContinuationItemsAction'}
+    for _, shelf in _find(data, wanted):
         for entry in _list(shelf.get('continuations')):
             for name in ('nextContinuationData', 'nextRadioContinuationData'):
                 token = _str(_get(entry, name, 'continuation'))
@@ -740,14 +792,14 @@ def _parse_account_menu(data):
     name = ''
     handle = ''
     byline = ''
-    for _, header in _find(data, ('activeAccountHeaderRenderer',)):
+    for _, header in _find(data, _ACTIVE_ACCT_KEYS):
         name = _text(header.get('accountName')) or name
         handle = _text(header.get('channelHandle')) or handle
         byline = _text(header.get('accountByline')) or byline
         break
     if not name:
         first_item = None
-        for _, item in _find(data, ('accountItemRenderer',)):
+        for _, item in _find(data, _ACCT_ITEM_KEYS):
             if first_item is None:
                 first_item = item
             if item.get('isSelected'):
@@ -768,8 +820,7 @@ def _parse_account_menu(data):
     if 'premium' in byline_low and not any(p in byline_low for p in _PREMIUM_UPSELL_PHRASES):
         saw_premium = True
 
-    for _, link in _find(data, ('compactLinkRenderer', 'menuNavigationItemRenderer', 'menuServiceItemRenderer',
-                                'metadataBadgeRenderer', 'badgeRenderer')):
+    for _, link in _find(data, _PREMIUM_NODE_KEYS):
         text = ' '.join(part for part in (
             _text(link.get('title')),
             _text(link.get('text')),
@@ -805,7 +856,7 @@ class YTMClient(object):
 
     # --- Transport ---
 
-    def _post(self, client_name, endpoint, payload, suffix='', token=None, hl=None):
+    def _post(self, client_name, endpoint, payload, suffix='', token=None, hl=None, idempotent=True):
         config = CLIENTS[client_name]
         client = dict(config['client'], hl=hl or self.language, gl=self.region)
         body = {'context': {'client': client}}
@@ -818,9 +869,13 @@ class YTMClient(object):
         if token:
             headers['Authorization'] = 'Bearer ' + token
             headers['X-Goog-Request-Time'] = str(int(time.time()))
+        wire = json.dumps(body, separators=(',', ':')).encode('utf-8')
         try:
-            raw = self._opener(url, json.dumps(body).encode('utf-8'), headers, TIMEOUT)
-            data = json.loads(raw.decode('utf-8'))
+            if self._opener is _default_opener:
+                raw = _default_opener(url, wire, headers, TIMEOUT, idempotent=idempotent)
+            else:
+                raw = self._opener(url, wire, headers, TIMEOUT)
+            data = json.loads(raw)
         except (OSError, ValueError) as exc:
             # URLError and HTTPError are OSError; JSON and UTF-8 errors are ValueError.
             raise InnertubeError('%s %s request failed: %s' % (client_name, endpoint, exc))
@@ -858,7 +913,7 @@ class YTMClient(object):
         if filter_type:
             payload['params'] = SEARCH_PARAMS[filter_type]
         for page in self._pages('web_remix', 'search', payload, _SEARCH_SHELVES):
-            yield [_card(card) for _, card in _find(page, ('musicCardShelfRenderer',))] \
+            yield [_card(card) for _, card in _find(page, _CARD_SHELF_KEYS)] \
                 + _items(page, _SEARCH_SHELVES)
             if not filter_type:
                 return
@@ -937,14 +992,14 @@ class YTMClient(object):
     def get_explore(self):
         data = self._browse('FEmusic_explore')
         new_releases = []
-        for _, shelf in _find(data, ('musicCarouselShelfRenderer',)):
+        for _, shelf in _find(data, _CAROUSEL_KEYS):
             if _carousel_header(shelf)[1][0] == 'FEmusic_new_releases_albums':
                 new_releases = [raw for raw in _items(shelf) if raw['kind'] == 'album']
                 break
         else:
             new_releases = [raw for raw in _items(data) if raw['kind'] == 'album']
         moods = []
-        for _, button in _find(data, ('musicNavigationButtonRenderer',)):
+        for _, button in _find(data, _NAV_BTN_KEYS):
             browse_id, _, params = _browse_info(button.get('clickCommand'))
             if browse_id == 'FEmusic_moods_and_genres_category' and params:
                 mood = models.normalize_collection(
@@ -980,7 +1035,7 @@ class YTMClient(object):
                 tracks.append(track)
         if not header['title'] and not tracks:
             raise InnertubeError('Album %s not found' % browse_id)
-        playlist = _ALBUM_PLAYLIST_RE.search(json.dumps(data))
+        playlist_id = _find_album_playlist_id(data)
         album = models.normalize_collection({
             'id': browse_id,
             'title': header['title'],
@@ -988,7 +1043,7 @@ class YTMClient(object):
             'year': header['year'],
             'track_count': len(tracks),
             'thumbnail': art,
-            'playlist_id': playlist.group(0) if playlist else '',
+            'playlist_id': playlist_id,
         }, 'album')
         album['artist_id'] = next((a['id'] for a in header['artists'] if a.get('id')), '')
         return {'album': album, 'tracks': tracks}
@@ -998,7 +1053,7 @@ class YTMClient(object):
         header = _header(data)
         name = header['title']
         top_songs, top_playlist = [], ''
-        for _, shelf in _find(data, ('musicShelfRenderer',)):
+        for _, shelf in _find(data, _ALBUM_SHELVES):
             more = _browse_info(_get(_runs(shelf.get('title')), 0, 'navigationEndpoint'))
             top_playlist = _strip_vl(more[0]) if more[0].startswith('VL') else ''
             for raw in _items(shelf):
@@ -1011,7 +1066,7 @@ class YTMClient(object):
         # Carousel titles are localized; English titles decide, then YouTube's order
         # (albums before singles).
         slots = {}
-        for _, shelf in _find(data, ('musicCarouselShelfRenderer',)):
+        for _, shelf in _find(data, _CAROUSEL_KEYS):
             title, more = _carousel_header(shelf)
             raws = [raw for raw in _items(shelf) if raw['kind'] == 'album']
             if not raws or title.casefold() in _OTHER_RELEASES:
@@ -1221,13 +1276,16 @@ class YTMClient(object):
         except OAuthError:
             return None
 
-    def _tv_collect(self, browse_id, kind, limit):
+    def _tv_collect(self, browse_id, kind, limit, stop_ids=None):
         token = self._tv_token()
         if not token:
             return []
         kinds = ('artist', 'channel') if kind == 'artist' else (kind,)
+        known = stop_ids if isinstance(stop_ids, (set, frozenset)) else (set(stop_ids) if stop_ids else None)
         out, seen = [], set()
         for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token):
+            page_count = 0
+            page_new = 0
             for raw in _items(page):
                 if raw['kind'] not in kinds or raw['id'] in seen:
                     continue
@@ -1235,23 +1293,34 @@ class YTMClient(object):
                 if entry:
                     seen.add(raw['id'])
                     out.append(entry)
+                    page_count += 1
+                    if known is not None and raw['id'] not in known:
+                        page_new += 1
                     if len(out) >= limit:
                         return out
+            if known is not None and page_count > 0 and page_new == 0:
+                return out
         return out
 
-    def get_liked_songs(self, limit=100):
+    def get_liked_songs(self, limit=100, stop_ids=None):
         if not self._signed_in():
             return []
         mode_fn = getattr(self.oauth, 'client_mode', None)
         use_data_api = (mode_fn() == 'custom_gcp') if callable(mode_fn) else True
         if use_data_api:
             try:
-                tracks = self.oauth.get_liked_songs(limit=limit)
+                if stop_ids is not None:
+                    try:
+                        tracks = self.oauth.get_liked_songs(limit=limit, stop_ids=stop_ids)
+                    except TypeError:
+                        tracks = self.oauth.get_liked_songs(limit=limit)
+                else:
+                    tracks = self.oauth.get_liked_songs(limit=limit)
                 if tracks:
                     return tracks
             except OAuthError:
                 pass
-        return self._tv_collect('FEmusic_liked_videos', 'track', limit)
+        return self._tv_collect('FEmusic_liked_videos', 'track', limit, stop_ids=stop_ids)
 
     def get_library_playlists(self, limit=50):
         return self._tv_collect('FEmusic_liked_playlists', 'playlist', limit)
@@ -1267,7 +1336,7 @@ class YTMClient(object):
         if not token:
             return False
         try:
-            self._post('tvhtml5', endpoint, payload, token=token)
+            self._post('tvhtml5', endpoint, payload, token=token, idempotent=False)
         except InnertubeError:
             return False
         return True
@@ -1374,8 +1443,8 @@ class YTMClient(object):
         }
         url = MUSIC_URL.format(endpoint='player', key=WEB_REMIX_KEY)
         try:
-            raw = self._opener(url, json.dumps(payload).encode('utf-8'), headers, TIMEOUT)
-            data = json.loads(raw.decode('utf-8'))
+            raw = self._opener(url, json.dumps(payload, separators=(',', ':')).encode('utf-8'), headers, TIMEOUT)
+            data = json.loads(raw)
         except (OSError, ValueError):
             return None, client_version
         if not isinstance(data, dict):

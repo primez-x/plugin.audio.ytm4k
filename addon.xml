@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.3" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.4" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -12,12 +12,19 @@
         <summary lang="en_GB">YouTube Music for Kodi with Audio/Video switching, Web-Cast, and Mobile Pairing</summary>
         <description lang="en_GB">Self-contained YouTube Music add-on for Kodi. Browse and play signed out immediately or connect your account via Google TV OAuth (QR code / device code) for Liked Songs, Cloud Playlists, Library Albums, and Subscriptions. Features local listen history, dynamic Home and Quick Picks, synced lyrics, Audio-only (PAPlayer) and Music Video (4K60 DASH + SponsorBlock) playback modes, a built-in mobile Web-Cast remote with automatic LAN multi-room discovery, and a native DIAL + YouTube Lounge TV-code cast receiver.</description>
         <platform>all</platform>
+        <reuselanguageinvoker>true</reuselanguageinvoker>
         <license>GPL-2.0-only</license>
         <source>https://github.com/primez-x/plugin.audio.ytm4k</source>
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.3
+        <news>v0.4.4
+- Enable reuselanguageinvoker with lazy module imports, offscreen ListItems, batched folder rendering, compact video queue snapshots that always play the clicked track, and instant start for large playlists in exact list order.
+- Replace forced full library re-downloads with targeted SyncLibrary payloads, optimistic local Like/Unlike cache patches, incremental Liked Songs delta sync, SQLite cache writes that skip unchanged values without losing writes from other processes, and stale-while-revalidate caching for playlists, albums, and artists.
+- Share one thread-safe HTTP/1.1 keep-alive connection pool and shared SSLContext with gzip compression across all network clients, keep a single bounded RAM buffer per SABR track with demand-gated prebuffering, and reuse thread-local SQLite WAL connections that close when the owner thread exits.
+- Cut background service overhead with event-driven playback, queue, and volume snapshots, diffed NextTrack properties, cached OAuth file and auth summary reads, non-Premium SABR skip, hardened QuickJS solver timeouts, 75-second Lounge polling, tmpfs DASH manifests on Linux, and gzip-compressed Web-Cast library responses.
+
+v0.4.3
 - Disable Kodi disk archive caching (cacheToDisc=False) on YTM4K dynamic directories so Kodi always loads current SQLite-cached Liked Songs, playlists, playback mode, and account state instead of serving stale .fi snapshots.
 - Reuse each track query string across play, alternate-mode, and lyrics context items to speed up large directory builds.
 

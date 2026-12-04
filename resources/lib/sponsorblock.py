@@ -11,12 +11,14 @@
 """
 
 import hashlib
+import io
 import json
 import math
 import re
 import urllib.error
 import urllib.parse
-import urllib.request
+
+import http_pool
 
 SPONSORBLOCK_API = 'https://sponsor.ajay.app/api/skipSegments/{prefix}'
 
@@ -36,9 +38,12 @@ _CATEGORY_GROUPS = {
 
 
 def _default_get(url):
-    request = urllib.request.Request(url, headers={'User-Agent': _USER_AGENT})
-    with urllib.request.urlopen(request, timeout=_TIMEOUT) as response:
-        return response.read()
+    status, resp_headers, raw = http_pool.request(
+        'GET', url, headers={'User-Agent': _USER_AGENT}, timeout=_TIMEOUT, accept_gzip=True,
+    )
+    if status >= 400:
+        raise urllib.error.HTTPError(url, status, 'HTTP %d' % status, resp_headers, io.BytesIO(raw))
+    return raw
 
 
 def categories_for(settings):
@@ -115,7 +120,7 @@ def fetch_segments(video_id, categories=DEFAULT_CATEGORIES, opener=None):
         if exc.code == 404:  # No segments known for this hash prefix.
             return []
         raise
-    return parse_segments(json.loads(raw.decode('utf-8')), video_id)
+    return parse_segments(json.loads(raw), video_id)
 
 
 class SegmentSkips(object):

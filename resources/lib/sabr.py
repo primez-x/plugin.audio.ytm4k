@@ -14,9 +14,9 @@
 import base64
 import http.client
 import re
-import urllib.error
 import urllib.parse
-import urllib.request
+
+import http_pool
 
 
 SABR_TIMEOUT = 20
@@ -307,71 +307,12 @@ def demux_ump(raw_bytes, target_itag):
     }
 
 
-class _KeepAlivePoster(object):
-    """Reuse one HTTP/1.1 keep-alive connection across sequential SABR chunk POSTs."""
-
-    def __init__(self):
-        self._scheme = ''
-        self._host = ''
-        self._conn = None
-
-    def _connect(self, scheme, host, timeout):
-        self.close()
-        cls = http.client.HTTPSConnection if scheme == 'https' else http.client.HTTPConnection
-        self._conn = cls(host, timeout=timeout)
-        self._scheme = scheme
-        self._host = host
-
-    def __call__(self, url, body, headers, timeout):
-        parsed = urllib.parse.urlsplit(url)
-        scheme = parsed.scheme or 'https'
-        host = parsed.netloc
-        path = parsed.path or '/'
-        if parsed.query:
-            path = path + '?' + parsed.query
-        req_headers = dict(headers)
-        req_headers['Connection'] = 'keep-alive'
-
-        for attempt in range(2):
-            if self._conn is None or self._scheme != scheme or self._host != host:
-                self._connect(scheme, host, timeout)
-            try:
-                self._conn.request('POST', path, body=body, headers=req_headers)
-                resp = self._conn.getresponse()
-                status = int(resp.status or 200)
-                raw = resp.read()
-                if (resp.getheader('Connection') or '').lower() == 'close':
-                    self.close()
-                return status, raw
-            except (OSError, http.client.HTTPException):
-                self.close()
-                if attempt:
-                    raise
-
-    def close(self):
-        conn = self._conn
-        self._conn = None
-        self._scheme = ''
-        self._host = ''
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
 def _default_post(url, body, headers, timeout):
-    req = urllib.request.Request(url, data=body, headers=headers, method='POST')
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, 'status', None)
-            if status is None:
-                status = resp.getcode()
-            return int(status or 200), resp.read()
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        return int(code), b''
+    status, _resp_headers, raw = http_pool.request(
+        'POST', url, body=body, headers=headers, timeout=timeout,
+        accept_gzip=False, follow_redirects=0, idempotent=True,
+    )
+    return int(status or 200), raw
 
 
 def _with_sabr_params(url, rn):
@@ -390,7 +331,11 @@ def _with_sabr_params(url, rn):
 
 
 def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_TRACK_BYTES, on_chunk=None):
-    """Download complete audio bytes for a SABR stream descriptor, raising SabrError on failure."""
+    """Download audio bytes for a SABR stream descriptor, raising SabrError on failure.
+
+    When on_chunk is provided, chunks stream straight to the callback without
+    allocating a duplicate buffer and the function returns b''.
+    """
     sabr_url = str(descriptor.get('sabr_url') or '').strip()
     ustreamer_bytes = _decode_ustreamer(descriptor.get('ustreamer_config'))
     itag = int(descriptor.get('itag') or 0)
@@ -401,8 +346,12 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
     if post_fn is not None:
         poster = post_fn
     else:
-        owned_poster = _KeepAlivePoster()
-        poster = owned_poster
+        owned_poster = http_pool.KeepAlivePoster(
+            timeout=SABR_TIMEOUT, stop_event=cancel_event, idempotent=True,
+        )
+        poster = lambda url, body, hdrs, timeout: owned_poster.post_status(
+            url, body, headers=hdrs, timeout=timeout, accept_gzip=False,
+        )
 
     last_modified = int(descriptor.get('last_modified') or 0)
     xtags = str(descriptor.get('xtags') or '')
@@ -424,7 +373,8 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
     last_seq = -1
     redirect_count = 0
     empty_count = 0
-    out = bytearray()
+    total_bytes = 0
+    out = bytearray() if on_chunk is None else None
 
     try:
         for rn in range(1, MAX_REQUESTS + 1):
@@ -466,7 +416,7 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
             if not segments:
                 if demuxed['sabr_error']:
                     raise SabrError('SABR server returned error frame')
-                if has_init and len(out) > 0:
+                if has_init and total_bytes > 0:
                     break
                 empty_count += 1
                 if empty_count >= 3:
@@ -492,11 +442,13 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
                     if end_ms > target_ms:
                         target_ms = end_ms
                 if chunk:
-                    if len(out) + len(chunk) > max_bytes:
+                    if total_bytes + len(chunk) > max_bytes:
                         raise SabrError('SABR stream exceeded size cap')
-                    out.extend(chunk)
+                    total_bytes += len(chunk)
                     if on_chunk is not None:
                         on_chunk(chunk)
+                    else:
+                        out.extend(chunk)
 
             if duration_ms > 0 and target_ms >= duration_ms - 250 and has_init:
                 break
@@ -506,6 +458,8 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
         if owned_poster is not None:
             owned_poster.close()
 
-    if not has_init or not out:
+    if not has_init or total_bytes <= 0:
         raise SabrError('SABR returned no playable audio data')
+    if on_chunk is not None:
+        return b''
     return bytes(out)

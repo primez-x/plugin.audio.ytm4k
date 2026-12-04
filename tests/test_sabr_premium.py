@@ -160,10 +160,16 @@ class SabrProtocolTests(unittest.TestCase):
         }
         streamed_chunks = []
         data = sabr.fetch_sabr_audio(desc, post_fn=fake_post, on_chunk=streamed_chunks.append)
-        self.assertEqual(data, b'WEBM_INIT_AUDIO_PART_1_AUDIO_PART_2')
-        self.assertEqual(b''.join(streamed_chunks), data)
+        # When on_chunk is provided, fetch_sabr_audio avoids duplicating the track buffer and returns b''.
+        self.assertEqual(data, b'')
+        self.assertEqual(b''.join(streamed_chunks), b'WEBM_INIT_AUDIO_PART_1_AUDIO_PART_2')
         self.assertGreaterEqual(len(streamed_chunks), 2)
         self.assertTrue(calls[1].startswith('https://rr9.googlevideo.com/videoplayback?'))
+
+        # Without on_chunk, fetch_sabr_audio assembles and returns the full audio bytes.
+        calls.clear()
+        full_data = sabr.fetch_sabr_audio(desc, post_fn=fake_post)
+        self.assertEqual(full_data, b'WEBM_INIT_AUDIO_PART_1_AUDIO_PART_2')
 
     def test_sabr_fetcher_raises_on_http_403(self):
         import sabr

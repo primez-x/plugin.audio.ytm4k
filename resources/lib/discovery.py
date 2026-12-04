@@ -52,7 +52,7 @@ def encode_beacon(device_uuid, room_name, http_port, playing_title='', playback_
 def decode_beacon(raw, sender_ip):
     """Parse a raw UDP beacon into a normalized peer dict, or None if invalid."""
     try:
-        data = json.loads(raw.decode('utf-8'))
+        data = json.loads(raw)
     except (UnicodeDecodeError, ValueError):
         return None
     if not isinstance(data, dict) or data.get('proto') != PROTOCOL:
@@ -138,7 +138,7 @@ class PeerDiscovery(object):
                 pass
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.bind(('', self.port))
-        sock.settimeout(1.0)
+        sock.settimeout(5.0)
         self._sock = sock
         self._listen_thread = threading.Thread(target=self._listen_loop, name='ytm4k-peer-rx', daemon=True)
         self._beacon_thread = threading.Thread(target=self._beacon_loop, name='ytm4k-peer-tx', daemon=True)
@@ -167,12 +167,17 @@ class PeerDiscovery(object):
 
     def stop(self):
         self._stop.set()
-        if self._sock is not None:
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
             try:
-                self._sock.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._sock = None
+            try:
+                sock.close()
+            except OSError:
+                pass
         for thread in (self._listen_thread, self._beacon_thread):
             if thread is not None and thread.is_alive():
                 thread.join(timeout=2.0)
