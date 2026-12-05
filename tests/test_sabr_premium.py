@@ -183,6 +183,48 @@ class SabrProtocolTests(unittest.TestCase):
         with self.assertRaises(sabr.SabrError):
             sabr.fetch_sabr_audio(desc, post_fn=lambda u, b, h, t: (403, b''))
 
+    def test_sabr_fetcher_retries_one_transient_connection_failure_per_request(self):
+        import http.client
+        import sabr
+        desc = {
+            'sabr_url': 'https://rr1.googlevideo.com/videoplayback?n=ok',
+            'ustreamer_config': base64.b64encode(b'U' * 32).decode('ascii'),
+            'itag': 774,
+            'duration': 5,
+        }
+        init = _pb_field_varint(1, 0) + _pb_field_varint(3, 774) + _pb_field_varint(8, 1)
+        seg = (
+            _pb_field_varint(1, 1) + _pb_field_varint(3, 774) + _pb_field_varint(9, 1)
+            + _pb_field_varint(11, 0) + _pb_field_varint(12, 5000)
+        )
+        reply = (
+            _ump_part(20, init) + _ump_part(21, _ump_varint(0) + b'INIT_')
+            + _ump_part(20, seg) + _ump_part(21, _ump_varint(1) + b'AUDIO')
+        )
+        calls = []
+
+        def flaky_post(url, body, headers, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                # A fresh connection reset or timeout: the same rn request is safe to send again.
+                raise ConnectionResetError('reset by peer')
+            return 200, reply
+
+        self.assertEqual(sabr.fetch_sabr_audio(desc, post_fn=flaky_post), b'INIT_AUDIO')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+
+        # A second consecutive failure of the same request fails the download.
+        calls.clear()
+
+        def dead_post(url, body, headers, timeout):
+            calls.append(url)
+            raise http.client.RemoteDisconnected('gone')
+
+        with self.assertRaises(sabr.SabrError):
+            sabr.fetch_sabr_audio(desc, post_fn=dead_post)
+        self.assertEqual(len(calls), 2)
+
 
 class JsSolverTests(unittest.TestCase):
     def setUp(self):

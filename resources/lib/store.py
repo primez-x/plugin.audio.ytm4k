@@ -283,8 +283,11 @@ class Store(object):
         val, is_fresh = self.cache_get_stale(key, now=now)
         return val if is_fresh else None
 
-    def cache_get_stale(self, key, now=None):
-        """Return (value, is_fresh) for a cached key, keeping expired values for stale-while-revalidate."""
+    def cache_get_stale(self, key, now=None, max_stale=None):
+        """Return (value, is_fresh) for a cached key, keeping expired values for stale-while-revalidate.
+
+        With max_stale, a value expired for longer than max_stale seconds returns (None, False).
+        """
         ts = time.time() if now is None else now
         with self._connect() as conn:
             row = conn.execute(
@@ -293,12 +296,15 @@ class Store(object):
             ).fetchone()
         if row is None:
             return None, False
+        age = ts - row['updated_at']
+        is_fresh = (row['ttl'] <= 0) or (age <= row['ttl'])
+        if not is_fresh and max_stale is not None and age > row['ttl'] + max_stale:
+            return None, False
         raw_json = row['value_json']
         try:
             value = json.loads(raw_json)
         except ValueError:
             return None, False
-        is_fresh = (row['ttl'] <= 0) or ((ts - row['updated_at']) <= row['ttl'])
         return value, is_fresh
 
     def cache_set(self, key, value, ttl=900, now=None):

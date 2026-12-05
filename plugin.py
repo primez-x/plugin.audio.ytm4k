@@ -368,8 +368,11 @@ class YTMPlugin(object):
         payload = {'force': bool(force)}
         if keys:
             payload['keys'] = list(keys)
-        self.xbmc.executebuiltin(
-            'NotifyAll(%s,SyncLibrary,%s)' % (ADDON_ID, json.dumps(payload, separators=(',', ':')))
+        # The NotifyAll builtin splits its arguments on the commas inside JSON data and drops the
+        # announcement; JSON-RPC carries the data as one JSON object.
+        kodi_bridge.jsonrpc(
+            self.xbmc, 'JSONRPC.NotifyAll',
+            {'sender': ADDON_ID, 'message': 'SyncLibrary', 'data': payload},
         )
 
     def _end_dir(self, handle, succeeded=True, cache_to_disc=False):
@@ -1056,7 +1059,9 @@ class YTMPlugin(object):
             if ctx_key.startswith('listctx:'):
                 tracks, _ = self.store.cache_get_stale(ctx_key)
             tracks = tracks if isinstance(tracks, list) else []
-            if idx >= len(tracks) or tracks[idx].get('video_id') != params.get('video_id'):
+            # A v0.4.3 URL (for example a Kodi favourite) has no video_id: trust the snapshot for that URL.
+            clicked_id = params.get('video_id')
+            if idx >= len(tracks) or (clicked_id and tracks[idx].get('video_id') != clicked_id):
                 # The snapshot expired and was pruned: play the clicked track from the URL fields.
                 clicked = _track_from_params(params)
                 if clicked and params.get('mv_id'):

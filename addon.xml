@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.4" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.5" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,14 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.4
+        <news>v0.4.5
+- Fix background library refresh: opening a stale Liked Songs, Playlists, Albums, Artists, playlist, album, or artist page now really updates the cached copy, and a refresh requested while another refresh runs is no longer lost.
+- Show playlists, albums, and artists from cache only while the copy is recent; older copies load live again, and a playlist or album that became empty now shows as empty.
+- Remove songs you unliked on another device from Liked Songs at the next refresh instead of keeping them for up to a day.
+- Retry a dropped 256 kbps Premium audio request once instead of falling back, and check Premium again every 6 hours so a new subscription enables 256 kbps without a restart.
+- Update the next-track info after shuffle or repeat changes, update the Web-Cast position right after a seek, keep Kodi favourites from v0.4.3 video queues playable, and ignore invalid tracks sent from Web-Cast instead of failing.
+
+v0.4.4
 - Enable reuselanguageinvoker with lazy module imports, offscreen ListItems, batched folder rendering, compact video queue snapshots that always play the clicked track, and instant start for large playlists in exact list order.
 - Replace forced full library re-downloads with targeted SyncLibrary payloads, optimistic local Like/Unlike cache patches, incremental Liked Songs delta sync, SQLite cache writes that skip unchanged values without losing writes from other processes, and stale-while-revalidate caching for playlists, albums, and artists.
 - Share one thread-safe HTTP/1.1 keep-alive connection pool and shared SSLContext with gzip compression across all network clients, keep a single bounded RAM buffer per SABR track with demand-gated prebuffering, and reuse thread-local SQLite WAL connections that close when the owner thread exits.

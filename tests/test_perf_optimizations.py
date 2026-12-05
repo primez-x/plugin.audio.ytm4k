@@ -190,6 +190,16 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
         addon, xbmc, xbmcgui, xbmcplugin, xbmcvfs = _install_kodi_stubs(self._tmp.name, settings)
         builtins = []
         xbmc.executebuiltin = lambda cmd: builtins.append(cmd)
+        notify_calls = []
+
+        def fake_rpc(raw):
+            req = json.loads(raw)
+            if req.get('method') == 'JSONRPC.NotifyAll':
+                notify_calls.append(req['params'])
+                return json.dumps({'result': 'OK'})
+            return json.dumps({'result': []})
+
+        xbmc.executeJSONRPC = fake_rpc
         sys.modules.pop('service', None)
         sys.modules.pop('plugin', None)
         service_mod = importlib.import_module('service')
@@ -248,23 +258,30 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
             }, ttl=3600, now=now)
             st.cache_set('lib:albums', [{'id': 'MPRE0', 'title': 'Stale Album'}], ttl=60, now=now - 500.0)
 
-            # Opening stale albums emits targeted SyncLibrary with keys=['lib:albums'] and force=False.
+            # Opening stale albums sends a targeted SyncLibrary with keys=['lib:albums'] and force=False.
+            # The NotifyAll builtin splits its arguments on the commas inside JSON data, so Kodi drops the
+            # announcement; JSON-RPC JSONRPC.NotifyAll carries the data as a real JSON object.
             plug.dispatch('plugin://plugin.audio.ytm4k/albums', 1)
-            self.assertTrue(builtins)
-            sync_cmd = [c for c in builtins if 'SyncLibrary' in c][-1]
-            self.assertIn('"keys":["lib:albums"]', sync_cmd)
-            self.assertIn('"force":false', sync_cmd)
+            self.assertFalse([c for c in builtins if c.startswith('NotifyAll(')])
+            self.assertEqual(notify_calls, [{
+                'sender': 'plugin.audio.ytm4k',
+                'message': 'SyncLibrary',
+                'data': {'force': False, 'keys': ['lib:albums']},
+            }])
 
-            # Service executes targeted sync for lib:albums ONLY without re-downloading lib:liked!
-            payload_json = sync_cmd.split('SyncLibrary,', 1)[1].rstrip(')')
-            svc.handle_notification('plugin.audio.ytm4k', 'Other.SyncLibrary', payload_json)
+            # Kodi delivers the announcement to Monitor.onNotification as 'Other.<message>' with data as a JSON string.
+            # The service executes the targeted sync for lib:albums ONLY without re-downloading lib:liked.
+            sent = notify_calls[-1]
+            svc.handle_notification(sent['sender'], 'Other.' + sent['message'], json.dumps(sent['data']))
             self.assertEqual(len(album_calls), 1)
             self.assertEqual(liked_calls, [])
 
             # Liking a track patches lib:liked optimistically with ZERO SyncLibrary notification.
             builtins.clear()
+            notify_calls.clear()
             plug.dispatch('plugin://plugin.audio.ytm4k/rate', 1, '?video_id=lik00000001&title=Liked+Now&artist=Art&rating=LIKE')
             self.assertFalse(any('SyncLibrary' in c for c in builtins))
+            self.assertEqual(notify_calls, [])
             patched, _ = st.cache_get_stale('lib:liked')
             self.assertEqual(patched['tracks'][0]['video_id'], 'lik00000001')
 
@@ -295,12 +312,12 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
                 'playlist': {'id': 'PLstale', 'title': 'Cached PL'},
                 'tracks': [{'type': 'track', 'video_id': 'old00000009', 'title': 'Cached Track', 'artist': 'A', 'album': '', 'duration': 100, 'thumbnail': ''}],
             }, ttl=60, now=now - 500.0)
-            builtins.clear()
+            notify_calls.clear()
             xbmcplugin.entries.clear()
             plug.dispatch('plugin://plugin.audio.ytm4k/playlist/PLstale', 1)
             self.assertEqual(playlist_calls, [])
             self.assertEqual(len(xbmcplugin.entries), 1)
-            self.assertTrue(any('playlist:PLstale' in c for c in builtins))
+            self.assertEqual([c['data'].get('keys') for c in notify_calls], [['playlist:PLstale']])
 
             # Unchanged digest skips value_json rewrite (returns False).
             self.assertFalse(st.cache_set('lib:albums', [{'id': 'MPRE1', 'title': 'Fresh Album'}], ttl=3600, now=now + 10))
@@ -310,7 +327,7 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
     def test_addon_xml_reuselanguageinvoker_and_lazy_plugin_imports(self):
         tree = ElementTree.parse(os.path.join(ROOT, 'addon.xml'))
         root = tree.getroot()
-        self.assertEqual(root.attrib.get('version'), '0.4.4')
+        self.assertEqual(root.attrib.get('version'), '0.4.5')
         meta = root.find(".//extension[@point='xbmc.addon.metadata']")
         self.assertIsNotNone(meta)
         reuse = meta.find('reuselanguageinvoker')
@@ -423,8 +440,8 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
             self.assertIn('Song 1', brief_title)
             self.assertEqual(rpc_log, [])
 
-            # Non-Premium auth_profile skips TVHTML5 SABR.
-            st.set_kv('auth_profile', {'status': 'valid', 'premium': 'no'})
+            # A recently verified non-Premium auth_profile skips TVHTML5 SABR.
+            st.set_kv('auth_profile', {'status': 'valid', 'premium': 'no', 'checked_at': time.time()})
             svc._resolve_audio(vid1)
             self.assertEqual(seen_allow_sabr, [False])
         finally:
@@ -524,6 +541,362 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
         finally:
             js_solver.SOLVE_TIMEOUT = orig_timeout
             solver.close()
+
+
+
+def _track(vid, title='Song'):
+    return {'type': 'track', 'video_id': vid, 'title': title, 'artist': 'Artist', 'album': '', 'duration': 180, 'thumbnail': ''}
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """Failure modes from the v0.4.4 review: each test fails on the v0.4.4 code."""
+
+    _SETTINGS = {
+        'webcast_enabled': False,
+        'lan_discovery': False,
+        'lounge_enabled': False,
+        'dial_enabled': False,
+        'prebuffer_next': False,
+        'autoplay_radio': False,
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _service(self, client, settings=None, rpc=None):
+        addon, xbmc, xbmcgui, xbmcplugin, xbmcvfs = _install_kodi_stubs(self._tmp.name, dict(settings or self._SETTINGS))
+        if rpc is not None:
+            xbmc.executeJSONRPC = rpc
+        sys.modules.pop('service', None)
+        sys.modules.pop('plugin', None)
+        service_mod = importlib.import_module('service')
+        st = store_mod.Store(self._tmp.name)
+        self.addCleanup(st.close)
+        svc = service_mod.YTMService(
+            addon=addon, xbmc_mod=xbmc, xbmcgui_mod=xbmcgui, xbmcvfs_mod=xbmcvfs,
+            store=st, oauth=_FakeOAuth(signed_in=True), client=client,
+            home_win=xbmcgui.Window(10000), sync_workers=True,
+        )
+        return svc, st, xbmc, xbmcgui, xbmcplugin, service_mod
+
+    def test_catalog_cache_serves_young_stale_entries_and_fetches_live_beyond_the_age_limit(self):
+        import controller as ctrl_mod
+        calls = []
+
+        class _Client(_FakeClient):
+            def get_playlist(self, pid, limit=2000):
+                calls.append(pid)
+                if pid == 'PLdown':
+                    raise OSError('offline')
+                return {'playlist': {'id': pid, 'title': 'Live'}, 'tracks': [_track('liv00000001', 'Live')]}
+
+        svc, st, *_rest = self._service(_Client())
+        now = time.time()
+        cached = {'playlist': {'id': 'x', 'title': 'Cached'}, 'tracks': [_track('old00000001', 'Cached')]}
+        ttl = ctrl_mod.HOME_TTL
+        limit = ctrl_mod.CATALOG_STALE_MAX_AGE
+        # Expired by less than the limit: instant render from cache, background refresh requested.
+        st.cache_set('playlist:PLyoung', cached, ttl=ttl, now=now - ttl - limit + 60)
+        data, needs_refresh = svc.ctrl.get_playlist_cached('PLyoung', now=now)
+        self.assertEqual(data['tracks'][0]['title'], 'Cached')
+        self.assertTrue(needs_refresh)
+        self.assertEqual(calls, [])
+        # Expired by more than the limit: live fetch, the cache holds the fresh result.
+        st.cache_set('playlist:PLold', cached, ttl=ttl, now=now - ttl - limit - 60)
+        data, needs_refresh = svc.ctrl.get_playlist_cached('PLold', now=now)
+        self.assertEqual(calls, ['PLold'])
+        self.assertEqual(data['tracks'][0]['title'], 'Live')
+        self.assertFalse(needs_refresh)
+        self.assertEqual(st.cache_get('playlist:PLold', now=now)['tracks'][0]['title'], 'Live')
+        # A failed live fetch still shows the old entry instead of an error.
+        st.cache_set('playlist:PLdown', cached, ttl=ttl, now=now - 7 * 86400 + 60)
+        data, needs_refresh = svc.ctrl.get_playlist_cached('PLdown', now=now)
+        self.assertEqual(data['tracks'][0]['title'], 'Cached')
+        self.assertTrue(needs_refresh)
+
+    def test_successful_refresh_stores_an_emptied_playlist_and_album(self):
+        class _Client(_FakeClient):
+            def get_playlist(self, pid, limit=2000):
+                return {'playlist': {'id': pid, 'title': 'Now Empty'}, 'tracks': []}
+
+            def get_album(self, bid):
+                return {'album': {'id': bid, 'title': 'Now Empty'}, 'tracks': []}
+
+        svc, st, *_rest = self._service(_Client())
+        now = time.time()
+        old = {'playlist': {'id': 'PLe', 'title': 'Old'}, 'tracks': [_track('old00000001')]}
+        st.cache_set('playlist:PLempty', old, ttl=60, now=now - 120)
+        svc.ctrl.sync_library(keys=['playlist:PLempty'], force=False, now=now)
+        self.assertEqual(st.cache_get('playlist:PLempty', now=now)['tracks'], [])
+
+        # The plugin-independent stale-while-revalidate path (Web-Cast) also stores the empty result.
+        st.cache_set('album:MPREempty', {'album': {'id': 'MPREempty'}, 'tracks': [_track('old00000002')]}, ttl=60, now=now - 120)
+        svc.ctrl.get_album('MPREempty')
+        for thread in threading.enumerate():
+            if thread.name.startswith('ytm4k-swr-'):
+                thread.join(5)
+        self.assertEqual(st.cache_get('album:MPREempty')['tracks'], [])
+
+    def test_sync_request_arriving_during_a_running_sync_is_processed_after_it(self):
+        entered = threading.Event()
+        gate = threading.Event()
+        playlist_calls = []
+
+        class _Client(_FakeClient):
+            def get_library_albums(self, limit=50):
+                entered.set()
+                gate.wait(5)
+                return [{'id': 'MPRE1', 'title': 'Album'}]
+
+            def get_playlist(self, pid, limit=2000):
+                playlist_calls.append(pid)
+                return {'playlist': {'id': pid, 'title': 'Late'}, 'tracks': [_track('lat00000001')]}
+
+        svc, st, *_rest = self._service(_Client())
+        first = threading.Thread(target=svc.ctrl.sync_library, kwargs={'keys': ['lib:albums'], 'force': True})
+        first.start()
+        self.assertTrue(entered.wait(5))
+        # The second request returns at once; the running sync picks the request up.
+        svc.ctrl.sync_library(keys=['playlist:PLlate'], force=False)
+        self.assertEqual(playlist_calls, [])
+        gate.set()
+        first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(playlist_calls, ['PLlate'])
+        self.assertEqual(st.cache_get('playlist:PLlate')['tracks'][0]['video_id'], 'lat00000001')
+
+    def test_delta_liked_sync_drops_tracks_unliked_inside_the_fetched_span(self):
+        server = {'pages': []}
+
+        class _Client(_FakeClient):
+            def get_liked_songs(self, limit=100, stop_ids=None):
+                return [dict(_track(v), type=None) for v in server['pages']]
+
+        svc, st, *_rest = self._service(_Client())
+        now = time.time()
+
+        def seed():
+            st.cache_set('lib:liked', {
+                'tracks': [_track(v) for v in ('aaaaaaaaaa1', 'bbbbbbbbbb2', 'cccccccccc3', 'dddddddddd4', 'eeeeeeeeee5')],
+                'complete': True,
+                'full_synced_at': now - 300.0,
+            }, ttl=60, now=now - 500.0)
+
+        def ids():
+            return [t['video_id'] for t in st.cache_get_stale('lib:liked')[0]['tracks']]
+
+        # B was unliked on the phone; the fetched pages end at C, so D and E lie beyond the fetched span.
+        seed()
+        server['pages'] = ['nnnnnnnnnn0', 'aaaaaaaaaa1', 'cccccccccc3']
+        svc.ctrl.sync_library(keys=['lib:liked'], force=False, now=now)
+        self.assertEqual(ids(), ['nnnnnnnnnn0', 'aaaaaaaaaa1', 'cccccccccc3', 'dddddddddd4', 'eeeeeeeeee5'])
+
+        # D was liked again (moves to the top) and B was unliked: the span ends at C, not at D.
+        seed()
+        server['pages'] = ['dddddddddd4', 'aaaaaaaaaa1', 'cccccccccc3']
+        svc.ctrl.sync_library(keys=['lib:liked'], force=False, now=now)
+        self.assertEqual(ids(), ['dddddddddd4', 'aaaaaaaaaa1', 'cccccccccc3', 'eeeeeeeeee5'])
+
+        # An empty reply (for example a failed token refresh) keeps the cached list.
+        seed()
+        server['pages'] = []
+        svc.ctrl.sync_library(keys=['lib:liked'], force=False, now=now)
+        self.assertEqual(ids(), ['aaaaaaaaaa1', 'bbbbbbbbbb2', 'cccccccccc3', 'dddddddddd4', 'eeeeeeeeee5'])
+
+    def test_shuffle_or_repeat_change_refreshes_cached_queue_index_and_next_track(self):
+        vid1, vid2, vid3 = '90bn6IuaNdc', 'qz0W4XPCiQs', 'dQw4w9WgXcQ'
+        url1 = 'plugin://plugin.audio.ytm4k/play?video_id=%s&title=Song+1&artist=Art' % vid1
+        queue = {'next': [{'title': 'Song 2', 'artist': ['Art'], 'file': 'plugin://plugin.audio.ytm4k/play?video_id=%s' % vid2}]}
+        rpc_log = []
+
+        def fake_rpc(raw):
+            method = json.loads(raw)['method']
+            rpc_log.append(method)
+            if method == 'Application.GetProperties':
+                return json.dumps({'result': {'volume': 75, 'muted': False}})
+            if method == 'Player.GetActivePlayers':
+                return json.dumps({'result': [{'playerid': 0, 'type': 'audio'}]})
+            if method == 'Player.GetProperties':
+                return json.dumps({'result': {'speed': 1, 'position': 0}})
+            if method == 'Player.GetItem':
+                return json.dumps({'result': {'item': {'title': 'Song 1', 'artist': ['Art'], 'file': url1}}})
+            if method == 'Playlist.GetItems':
+                return json.dumps({'result': {'items': queue['next']}})
+            return json.dumps({'result': []})
+
+        svc, _st, _xbmc, xbmcgui, *_rest = self._service(_FakeClient(), rpc=fake_rpc)
+        home = svc.home
+
+        class _Player(object):
+            t = 5.0
+
+            def isPlaying(self):
+                return True
+
+            def getPlayingFile(self):
+                return url1
+
+            def getTime(self):
+                return self.t
+
+            def getTotalTime(self):
+                return 200.0
+
+        player = _Player()
+        svc.tick(player, now=1000.0)
+        self.assertEqual(home.getProperty('YTM4K.NextTrackTitle'), 'Song 2')
+        # Kodi shuffles the queue: Player.OnPropertyChanged is the only notification.
+        queue['next'] = [{'title': 'Song 3', 'artist': ['Art'], 'file': 'plugin://plugin.audio.ytm4k/play?video_id=%s' % vid3}]
+        rpc_log.clear()
+        svc.handle_notification('xbmc', 'Player.OnPropertyChanged', '{"property":{"shuffled":true}}')
+        player.t = 6.0
+        svc.tick(player, now=1001.0)
+        self.assertIn('Player.GetProperties', rpc_log)
+        self.assertEqual(home.getProperty('YTM4K.NextTrackTitle'), 'Song 3')
+
+    def test_cached_non_premium_answer_is_reverified_after_the_verification_ttl(self):
+        import controller as ctrl_mod
+        seen_allow_sabr = []
+        verified = []
+
+        class _AudioClient(_FakeClient):
+            def resolve_audio_stream(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=False):
+                seen_allow_sabr.append(allow_sabr)
+                return {'url': 'https://example.invalid/a', 'mime': 'audio/webm'}
+
+        svc, st, *_rest = self._service(_AudioClient())
+        svc.js_solver.has_qjs_binary = lambda: True
+        now = time.time()
+
+        def fake_verify(now=None):
+            verified.append(True)
+            st.set_kv('auth_profile', {'status': 'valid', 'premium': 'yes', 'checked_at': time.time()})
+
+        svc.ctrl.verify_account = fake_verify
+        # A recent "no" answer skips SABR without a verification round trip.
+        st.set_kv('auth_profile', {'status': 'valid', 'premium': 'no', 'checked_at': now - 60})
+        svc._resolve_audio('90bn6IuaNdc')
+        self.assertEqual((seen_allow_sabr, verified), ([False], []))
+        # After the TTL the "no" answer is verified again; the user bought Premium meanwhile.
+        st.set_kv('auth_profile', {'status': 'valid', 'premium': 'no', 'checked_at': now - ctrl_mod.AUTH_VERIFY_TTL - 1})
+        svc._resolve_audio('90bn6IuaNdc')
+        self.assertEqual(verified, [True])
+        self.assertEqual(seen_allow_sabr, [False, True])
+
+    def test_webcast_play_and_queue_normalize_untrusted_tracks(self):
+        svc, _st, xbmc, *_rest = self._service(_FakeClient())
+        added = []
+
+        class _RecPlayList(object):
+            def __init__(self, pid):
+                pass
+
+            def clear(self):
+                pass
+
+            def add(self, url, li, index=-1):
+                added.append(url)
+
+        class _RecPlayer(object):
+            def play(self, item, startpos=0):
+                pass
+
+        xbmc.PlayList = _RecPlayList
+        xbmc.Player = _RecPlayer
+        incoming = [{'type': 'track', 'video_id': 'dQw4w9WgXcQ'}, {'type': 'track', 'video_id': '../../evil'}]
+        result = svc.ctrl.play_request({'tracks': incoming})
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['count'], 1)
+        self.assertEqual(len(added), 1)
+        self.assertIn('video_id=dQw4w9WgXcQ', added[0])
+        self.assertNotIn('evil', added[0])
+        added.clear()
+        result = svc.ctrl.queue_add({'tracks': incoming})
+        self.assertEqual(result, {'ok': True, 'added': 1})
+        self.assertNotIn('evil', added[0])
+
+    def test_v043_play_queue_favourite_without_video_id_plays_the_snapshot(self):
+        _svc, st, xbmc, xbmcgui, xbmcplugin, _service_mod = self._service(
+            _FakeClient(), settings=dict(self._SETTINGS, playback_mode='video_when_available'),
+        )
+        played = []
+
+        class _RecPlayer(object):
+            def play(self, item, startpos=0):
+                played.append(startpos)
+
+        xbmc.Player = _RecPlayer
+        plugin_mod = importlib.import_module('plugin')
+        plug = plugin_mod.YTMPlugin(
+            addon=sys.modules['xbmcaddon'].Addon(), xbmc_mod=xbmc, xbmcgui_mod=xbmcgui, xbmcplugin_mod=xbmcplugin,
+            xbmcvfs_mod=sys.modules['xbmcvfs'], store=st, oauth=_FakeOAuth(signed_in=True), client=_FakeClient(),
+            home_win=xbmcgui.Window(10000),
+        )
+        st.cache_set('listctx:liked', [_track('aaaaaaaaaa1'), _track('bbbbbbbbbb2')], ttl=1800)
+        plug.dispatch('plugin://plugin.audio.ytm4k/play_queue', 1, '?ctx=listctx%3Aliked&index=1')
+        self.assertEqual(played, [1])
+
+    def test_seek_pushes_the_new_position_to_webcast_on_the_next_tick(self):
+        vid1 = '90bn6IuaNdc'
+        url1 = 'plugin://plugin.audio.ytm4k/play?video_id=%s&title=Song+1&artist=Art' % vid1
+
+        def fake_rpc(raw):
+            method = json.loads(raw)['method']
+            if method == 'Application.GetProperties':
+                return json.dumps({'result': {'volume': 75, 'muted': False}})
+            if method == 'Player.GetActivePlayers':
+                return json.dumps({'result': [{'playerid': 0, 'type': 'audio'}]})
+            if method == 'Player.GetProperties':
+                return json.dumps({'result': {'speed': 1, 'position': 0}})
+            if method == 'Player.GetItem':
+                return json.dumps({'result': {'item': {'title': 'Song 1', 'artist': ['Art'], 'file': url1}}})
+            return json.dumps({'result': []})
+
+        svc, *_rest = self._service(_FakeClient(), rpc=fake_rpc)
+        pushed = []
+
+        class _Http(object):
+            def has_sse_clients(self):
+                return True
+
+            def notify_status_change(self):
+                pushed.append(svc.get_cached_status().get('position'))
+
+        class _Player(object):
+            t = 5.0
+
+            def isPlaying(self):
+                return True
+
+            def getPlayingFile(self):
+                return url1
+
+            def getTime(self):
+                return self.t
+
+            def getTotalTime(self):
+                return 200.0
+
+        svc.http_server = _Http()
+        player = _Player()
+        svc.tick(player, now=1000.0)
+        player.t = 6.0
+        svc.tick(player, now=1001.0)
+        pushed.clear()
+        # The user seeks to 120 s; the next tick (1 s later) must push the new position, not wait 5 s.
+        player.t = 120.0
+        svc.handle_notification('xbmc', 'Player.OnSeek', '{}')
+        svc.tick(player, now=1002.0)
+        self.assertTrue(pushed)
+        self.assertEqual(pushed[-1], 120.0)
+        # Steady playback keeps the 5 s cadence.
+        pushed.clear()
+        player.t = 121.0
+        svc.tick(player, now=1003.0)
+        self.assertEqual(pushed, [])
 
 
 if __name__ == '__main__':

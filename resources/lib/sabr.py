@@ -393,10 +393,16 @@ def fetch_sabr_audio(descriptor, post_fn=None, cancel_event=None, max_bytes=MAX_
                 hl=hl,
                 gl=gl,
             )
-            try:
-                status, raw = poster(_with_sabr_params(current_url, rn), req_bytes, headers, SABR_TIMEOUT)
-            except (OSError, http.client.HTTPException) as exc:
-                raise SabrError('SABR HTTP failed: %s' % exc) from exc
+            req_url = _with_sabr_params(current_url, rn)
+            # One retry per request: a reset or timeout on a fresh connection is transient, and the
+            # same rn request is idempotent.
+            for attempt in range(2):
+                try:
+                    status, raw = poster(req_url, req_bytes, headers, SABR_TIMEOUT)
+                    break
+                except (OSError, http.client.HTTPException) as exc:
+                    if attempt or (cancel_event is not None and cancel_event.is_set()):
+                        raise SabrError('SABR HTTP failed: %s' % exc) from exc
 
             if status != 200:
                 raise SabrError('SABR endpoint returned HTTP %d' % status)

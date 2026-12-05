@@ -472,8 +472,8 @@ class PluginTest(unittest.TestCase):
 
     def test_liked_stale_cache_returns_immediately_and_triggers_background_sync(self):
         plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
-        builtins = []
-        plug.xbmc.executebuiltin = lambda cmd: builtins.append(cmd)
+        notified = []
+        plug.xbmc.executeJSONRPC = lambda raw: notified.append(json.loads(raw)) or json.dumps({'result': 'OK'})
         stale_tracks = [
             {'type': 'track', 'video_id': 'stl%08d' % i, 'title': 'Stale %d' % i, 'artist': 'Artist', 'album': '', 'duration': 180, 'thumbnail': ''}
             for i in range(25)
@@ -483,13 +483,15 @@ class PluginTest(unittest.TestCase):
 
         plug.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
         self.assertEqual(len(xp.entries), 25)
-        self.assertTrue(any('SyncLibrary' in cmd for cmd in builtins))
+        self.assertTrue(any(
+            req['method'] == 'JSONRPC.NotifyAll' and req['params']['message'] == 'SyncLibrary' for req in notified
+        ))
 
     def test_liked_cold_cache_fetches_fast_first_page_and_triggers_full_background_sync(self):
         plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)
-        builtins = []
+        notified = []
         requested_limits = []
-        plug.xbmc.executebuiltin = lambda cmd: builtins.append(cmd)
+        plug.xbmc.executeJSONRPC = lambda raw: notified.append(json.loads(raw)) or json.dumps({'result': 'OK'})
 
         def fake_liked(limit=200):
             requested_limits.append(limit)
@@ -502,7 +504,9 @@ class PluginTest(unittest.TestCase):
         plug.dispatch('plugin://plugin.audio.ytm4k/liked/', 1)
         self.assertEqual(requested_limits, [200])
         self.assertEqual(len(xp.entries), 200)
-        self.assertTrue(any('SyncLibrary' in cmd for cmd in builtins))
+        self.assertTrue(any(
+            req['method'] == 'JSONRPC.NotifyAll' and req['params']['message'] == 'SyncLibrary' for req in notified
+        ))
 
     def test_dynamic_directories_disable_kodi_disk_archive_cache(self):
         plug, xp, _home = self._make_plugin(settings={'playback_mode': 'audio_only'}, signed_in=True)

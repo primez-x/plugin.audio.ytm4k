@@ -241,6 +241,13 @@ class YTMService(object):
     def _resolve_audio(self, video_id):
         codec = self._setting('audio_codec', 'opus')
         is_non_premium = (self.ctrl.cached_premium_status() == 'no')
+        if is_non_premium and self.ctrl.auth_verification_stale():
+            # A "no" answer older than the verification TTL may be outdated (the user bought Premium).
+            try:
+                self.ctrl.verify_account()
+            except Exception as exc:
+                self._log('Premium re-verification failed: %s' % exc, self.xbmc.LOGWARNING)
+            is_non_premium = (self.ctrl.cached_premium_status() == 'no')
         allow_sabr = bool(
             self.oauth.is_signed_in()
             and (not is_non_premium)
@@ -340,10 +347,12 @@ class YTMService(object):
             if self.http_server:
                 self.http_server.notify_status_change()
             return
-        if sender == 'xbmc' and method in ('Playlist.OnAdd', 'Playlist.OnRemove', 'Playlist.OnClear'):
+        if sender == 'xbmc' and method in (
+            'Playlist.OnAdd', 'Playlist.OnRemove', 'Playlist.OnClear', 'Player.OnPropertyChanged',
+        ):
             with self._lock:
                 self._playlist_rev += 1
-                # A removal before the current item shifts the queue index.
+                # A removal before the current item, or a shuffle or repeat change, shifts the queue index and next track.
                 self._snap_gen += 1
             if self.http_server:
                 self.http_server.notify_status_change()
@@ -357,6 +366,9 @@ class YTMService(object):
                 if method in ('Player.OnPlay', 'Player.OnAVStart', 'Player.OnAVChange'):
                     self._item_gen += 1
                     self._playlist_rev += 1
+                elif method == 'Player.OnSeek':
+                    # The snapshot still holds the old position: the next tick (within 1 s) pushes the new one.
+                    self._last_sse_push = 0.0
                 elif method == 'Player.OnPause':
                     self._cached_paused = True
                     if isinstance(self._status_snapshot, dict):
@@ -365,7 +377,8 @@ class YTMService(object):
                     self._cached_paused = False
                     if isinstance(self._status_snapshot, dict):
                         self._status_snapshot['paused'] = False
-            if self.http_server:
+            # During YTM4K playback the next tick pushes the seek with the new position.
+            if self.http_server and not (method == 'Player.OnSeek' and self._loaded_stream):
                 self.http_server.notify_status_change()
             if self._loaded_stream or method in ('Player.OnPlay', 'Player.OnAVStart'):
                 self._push_lounge_state_async()
