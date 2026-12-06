@@ -21,6 +21,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
+import math
 import re
 import time
 import unicodedata
@@ -248,6 +249,64 @@ def _str(value):
 
 def _int(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _finite_float(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+            return num if math.isfinite(num) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_loudness(data, fmt):
+    """Return (track_lufs, loudness_db) from YouTube player audioConfig and format metadata."""
+    audio_cfg = _dict(_get(data, 'playerConfig', 'audioConfig'))
+    ac_loudness_db = _finite_float(audio_cfg.get('loudnessDb'))
+    fmt_loudness_db = _finite_float(fmt.get('loudnessDb')) if isinstance(fmt, dict) else None
+    loudness_db = fmt_loudness_db if fmt_loudness_db is not None else ac_loudness_db
+    if loudness_db is not None and not (-40.0 <= loudness_db <= 40.0):
+        loudness_db = None
+
+    target_lkfs = _finite_float(audio_cfg.get('loudnessTargetLkfs'))
+    if target_lkfs is None or not (-40.0 <= target_lkfs <= 0.0):
+        target_lkfs = -14.0
+
+    abs_lkfs = _finite_float(audio_cfg.get('trackAbsoluteLoudnessLkfs'))
+    if abs_lkfs is None:
+        abs_lkfs = _finite_float(audio_cfg.get('perceptualLoudnessDb'))
+
+    track_lufs = None
+    if abs_lkfs is not None and -60.0 <= abs_lkfs <= 10.0:
+        track_lufs = abs_lkfs
+        if (
+            fmt_loudness_db is not None
+            and ac_loudness_db is not None
+            and -40.0 <= fmt_loudness_db <= 40.0
+            and -40.0 <= ac_loudness_db <= 40.0
+        ):
+            track_lufs += (fmt_loudness_db - ac_loudness_db)
+    elif loudness_db is not None:
+        track_lufs = target_lkfs + loudness_db
+
+    if track_lufs is not None:
+        if not (-60.0 <= track_lufs <= 10.0):
+            track_lufs = None
+        else:
+            track_lufs = round(track_lufs, 2)
+    if loudness_db is not None:
+        loudness_db = round(loudness_db, 2)
+    return track_lufs, loudness_db
 
 
 def _seconds(value):
@@ -1505,6 +1564,7 @@ class YTMClient(object):
         bitrate = _int(best.get('bitrate'))
         raw_cl = _str(best.get('contentLength'))
         content_length = int(raw_cl) if (raw_cl.isascii() and raw_cl.isdigit()) else _int(best.get('contentLength'))
+        track_lufs, loudness_db = _extract_loudness(data, best)
 
         # 1. Direct URL or signatureCipher when present.
         direct_url = _str(best.get('url'))
@@ -1520,6 +1580,8 @@ class YTMClient(object):
                 'itag': itag,
                 'bitrate': bitrate,
                 'duration': duration,
+                'track_lufs': track_lufs,
+                'loudness_db': loudness_db,
                 'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                 'client': 'tvhtml5',
                 'transport': 'direct',
@@ -1536,6 +1598,8 @@ class YTMClient(object):
                     'itag': itag,
                     'bitrate': bitrate,
                     'duration': duration,
+                    'track_lufs': track_lufs,
+                    'loudness_db': loudness_db,
                     'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                     'client': 'tvhtml5',
                     'transport': 'direct',
@@ -1568,6 +1632,8 @@ class YTMClient(object):
                 'bitrate': bitrate,
                 'duration': duration,
                 'content_length': content_length,
+                'track_lufs': track_lufs,
+                'loudness_db': loudness_db,
                 'client_version': client_version,
                 'hl': self.language,
                 'gl': self.region,
@@ -1594,12 +1660,15 @@ class YTMClient(object):
                         or _seconds(_get(data, 'videoDetails', 'lengthSeconds')))
             itag = best.get('itag')
             tier = 'premium_256k' if (itag in PREMIUM_AUDIO_ITAGS or _int(best.get('bitrate')) >= 220000) else 'standard'
+            track_lufs, loudness_db = _extract_loudness(data, best)
             return {
                 'url': best['url'],
                 'mime': best['mimeType'].split(';')[0].strip(),
                 'itag': itag,
                 'bitrate': _int(best.get('bitrate')),
                 'duration': duration,
+                'track_lufs': track_lufs,
+                'loudness_db': loudness_db,
                 'headers': {'User-Agent': CLIENTS[client_name]['headers']['User-Agent']},
                 'client': client_name,
                 'transport': 'direct',

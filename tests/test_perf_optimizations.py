@@ -327,7 +327,7 @@ class SyncLibraryAndPluginOptimizationsTests(unittest.TestCase):
     def test_addon_xml_reuselanguageinvoker_and_lazy_plugin_imports(self):
         tree = ElementTree.parse(os.path.join(ROOT, 'addon.xml'))
         root = tree.getroot()
-        self.assertEqual(root.attrib.get('version'), '0.4.5')
+        self.assertEqual(root.attrib.get('version'), '0.5.0')
         meta = root.find(".//extension[@point='xbmc.addon.metadata']")
         self.assertIsNotNone(meta)
         reuse = meta.find('reuselanguageinvoker')

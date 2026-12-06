@@ -151,6 +151,42 @@ msgctxt "#32048"
 msgid "Fetch synced lyrics (LRCLIB)"
 msgstr ""
 
+msgctxt "#32049"
+msgid "Volume normalization"
+msgstr ""
+
+msgctxt "#32090"
+msgid "Levels Opus tracks to the target loudness using YouTube loudness metadata, preventing tracks from blasting much louder than TV shows or jumping between songs. Disabling normalization plays raw unlevelled YouTube streams at full mastered loudness."
+msgstr ""
+
+msgctxt "#32091"
+msgid "Target loudness level"
+msgstr ""
+
+msgctxt "#32092"
+msgid "Sets the target output loudness for normalized Opus streams. Lower values match TV and movie levels on soundbars and AV receivers; higher values play louder."
+msgstr ""
+
+msgctxt "#32093"
+msgid "-23 LUFS (Match TV and movies)"
+msgstr ""
+
+msgctxt "#32094"
+msgid "-20 LUFS (Slightly louder than TV)"
+msgstr ""
+
+msgctxt "#32095"
+msgid "-18 LUFS (ReplayGain standard)"
+msgstr ""
+
+msgctxt "#32096"
+msgid "-16 LUFS (Apple Music level)"
+msgstr ""
+
+msgctxt "#32097"
+msgid "-14 LUFS (YouTube Music loud)"
+msgstr ""
+
 msgctxt "#32050"
 msgid "Enable Web-Cast remote & setup server"
 msgstr ""

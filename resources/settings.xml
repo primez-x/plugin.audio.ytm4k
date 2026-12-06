@@ -222,6 +222,32 @@
                         <heading>32035</heading>
                     </control>
                 </setting>
+                <setting id="volume_normalization" type="boolean" label="32049" help="32090">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="target_loudness" type="string" label="32091" help="32092">
+                    <level>0</level>
+                    <default>-23</default>
+                    <constraints>
+                        <options>
+                            <option label="32093">-23</option>
+                            <option label="32094">-20</option>
+                            <option label="32095">-18</option>
+                            <option label="32096">-16</option>
+                            <option label="32097">-14</option>
+                        </options>
+                    </constraints>
+                    <dependencies>
+                        <dependency type="enable">
+                            <condition operator="is" setting="volume_normalization">true</condition>
+                        </dependency>
+                    </dependencies>
+                    <control type="list" format="string">
+                        <heading>32091</heading>
+                    </control>
+                </setting>
                 <setting id="hdr" type="string" label="32039" help="32040">
                     <level>0</level>
                     <default>auto</default>

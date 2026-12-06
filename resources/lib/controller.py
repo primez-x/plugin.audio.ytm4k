@@ -280,6 +280,11 @@ class YTMController(object):
         mime = str(info.get('mime') or '')
         transport = str(info.get('transport') or 'direct')
         tier = str(info.get('tier') or 'standard')
+        gain_db = info.get('gain_db')
+        track_lufs = info.get('track_lufs')
+        if self.home_win is not None:
+            self.home_win.setProperty('YTM4K.StreamGainDb', '%.2f' % float(gain_db) if isinstance(gain_db, (int, float)) else '')
+            self.home_win.setProperty('YTM4K.TrackLufs', '%.2f' % float(track_lufs) if isinstance(track_lufs, (int, float)) else '')
         sig = (itag, bitrate, mime, transport, tier)
         if sig == self._last_stream_sig:
             return

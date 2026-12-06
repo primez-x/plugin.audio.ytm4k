@@ -24,7 +24,9 @@
 
 import collections
 import http.client
+import math
 import re
+import struct
 import threading
 import time
 import urllib.error
@@ -36,6 +38,12 @@ import sabr
 UPSTREAM_TIMEOUT = 15
 CHUNK_BYTES = 64 * 1024
 DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024
+DEFAULT_TARGET_LOUDNESS = -23.0
+DEFAULT_ASSUMED_TRACK_LUFS = -14.0
+_WEBM_CLUSTER_ID = b'\x1f\x43\xb6\x75'
+_OPUS_HEAD_MAGIC = b'OpusHead'
+_OPUS_HEAD_LEN = 19
+_OPUS_SCAN_LIMIT = 65536
 # googlevideo answers 403 (or 410) when the signed URL expired.
 EXPIRED_CODES = (403, 410)
 
@@ -64,6 +72,73 @@ _FAILURES = (ProxyError,) + _READ_ERRORS
 def _default_open(request):
     headers = dict(request.header_items())
     return http_pool.open_stream('GET', request.full_url, headers=headers, timeout=UPSTREAM_TIMEOUT)
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+            return num if math.isfinite(num) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _is_opus_mime(mime):
+    low = str(mime or '').lower()
+    return 'opus' in low or 'webm' in low
+
+
+def compute_gain_db(track_lufs, target_lufs=DEFAULT_TARGET_LOUDNESS, enabled=True, max_boost_db=0.0):
+    """Compute lossless gain adjustment in dB to match target_lufs without peak clipping."""
+    if not enabled:
+        return 0.0
+    target = _finite_number(target_lufs)
+    if target is None or not (-40.0 <= target <= -5.0):
+        target = DEFAULT_TARGET_LOUDNESS
+    measured = _finite_number(track_lufs)
+    if measured is None or not (-60.0 <= measured <= 10.0):
+        measured = DEFAULT_ASSUMED_TRACK_LUFS
+    gain = target - measured
+    gain = max(-40.0, min(float(max_boost_db), gain))
+    return round(gain, 2)
+
+
+def patch_opus_head_gain(buf, gain_db, mime=''):
+    """Patch RFC 7845 OpusHead output_gain (Q7.8 dB) in place inside a WebM init segment."""
+    if mime and not _is_opus_mime(mime):
+        return False
+    delta_db = _finite_number(gain_db)
+    if delta_db is None or abs(delta_db) < 0.05:
+        return False
+    limit = min(len(buf), _OPUS_SCAN_LIMIT)
+    cluster_pos = buf.find(_WEBM_CLUSTER_ID, 0, limit)
+    if cluster_pos >= 0:
+        limit = cluster_pos
+    start = 0
+    while start < limit:
+        idx = buf.find(_OPUS_HEAD_MAGIC, start, limit)
+        if idx < 0 or idx + _OPUS_HEAD_LEN > limit:
+            return False
+        ver = buf[idx + 8]
+        channels = buf[idx + 9]
+        mapping = buf[idx + 18]
+        if ver == 1 and 1 <= channels <= 8 and mapping in (0, 1, 255):
+            orig_q78 = struct.unpack_from('<h', buf, idx + 16)[0]
+            delta_q78 = int(round(delta_db * 256.0))
+            new_q78 = max(-32768, min(32767, orig_q78 + delta_q78))
+            struct.pack_into('<h', buf, idx + 16, new_q78)
+            return True
+        start = idx + 1
+    return False
 
 
 def parse_range(header):
@@ -118,6 +193,15 @@ def _validated(info):
         raise ProxyError('resolver gave an unusable duration')
 
     transport = str(info.get('transport') or 'direct')
+    track_lufs = _finite_number(info.get('track_lufs'))
+    if track_lufs is not None and not (-60.0 <= track_lufs <= 10.0):
+        track_lufs = None
+    loudness_db = _finite_number(info.get('loudness_db'))
+    if loudness_db is not None and not (-40.0 <= loudness_db <= 40.0):
+        loudness_db = None
+    gain_db = _finite_number(info.get('gain_db'))
+    if gain_db is not None and not (-40.0 <= gain_db <= 20.0):
+        gain_db = None
     out = {
         'mime': mime,
         'headers': dict(headers),
@@ -127,6 +211,9 @@ def _validated(info):
         'bitrate': info.get('bitrate') or 0,
         'tier': str(info.get('tier') or 'standard'),
         'client': str(info.get('client') or ''),
+        'track_lufs': track_lufs,
+        'loudness_db': loudness_db,
+        'gain_db': gain_db,
     }
     if transport == 'sabr':
         sabr_url = info.get('sabr_url')
@@ -194,11 +281,13 @@ class AudioProxyManager(object):
     def __init__(self, resolver, prebuffer_bytes=512 * 1024, max_cache_tracks=3, url_ttl=1800,
                  upstream_opener=None, clock=time.monotonic, fallback_resolver=None,
                  sabr_fetcher=None, on_stream_resolved=None,
-                 max_cache_bytes=DEFAULT_MAX_CACHE_BYTES, sabr_prebuffer_bytes=None):
+                 max_cache_bytes=DEFAULT_MAX_CACHE_BYTES, sabr_prebuffer_bytes=None,
+                 gain_calculator=None):
         self._resolver = resolver
         self._fallback_resolver = fallback_resolver
         self._sabr_fetcher = sabr_fetcher or sabr.fetch_sabr_audio
         self._on_stream_resolved = on_stream_resolved
+        self._gain_calculator = gain_calculator
         self.prebuffer_bytes = max(0, int(prebuffer_bytes))
         if sabr_prebuffer_bytes is not None:
             self.sabr_prebuffer_bytes = max(0, int(sabr_prebuffer_bytes))
@@ -337,6 +426,17 @@ class AudioProxyManager(object):
             except Exception:
                 pass
 
+    def _apply_gain_info(self, info):
+        if self._gain_calculator is not None:
+            try:
+                computed = _finite_number(self._gain_calculator(info))
+            except Exception:
+                computed = None
+            info['gain_db'] = computed if computed is not None else 0.0
+        elif info.get('gain_db') is None:
+            info['gain_db'] = 0.0
+        return info
+
     def _resolve(self, track, stale_url=None, use_fallback=False):
         """The stream of track; resolve again when the URL is old or stale_url failed."""
         with track.lock:
@@ -350,7 +450,7 @@ class AudioProxyManager(object):
                 answer = fn(track.video_id)
             except Exception as exc:  # The resolver is a plug-in boundary.
                 raise ProxyError('resolver failed: %s' % exc) from exc
-            fresh = _validated(answer)
+            fresh = self._apply_gain_info(_validated(answer))
             with self._lock:
                 if info is not None and (fresh['mime'] != info['mime'] or fresh['transport'] != info['transport']):
                     track.size, track.head = None, None
@@ -363,7 +463,7 @@ class AudioProxyManager(object):
         if self._fallback_resolver is None:
             raise ProxyError('SABR failed: %s' % exc) from exc
         fallback_raw = self._fallback_resolver(track.video_id)
-        fallback = _validated(fallback_raw)
+        fallback = self._apply_gain_info(_validated(fallback_raw))
         with self._lock:
             track.info, track.resolved_at = fallback, self._clock()
             track.size, track.head = None, None
@@ -371,13 +471,25 @@ class AudioProxyManager(object):
         return False
 
     def _run_sabr_producer(self, track, info, pause_after_bytes=0):
+        gain_db = _finite_number(info.get('gain_db')) or 0.0
+        want_patch = bool(abs(gain_db) >= 0.05 and _is_opus_mime(info.get('mime')))
+        patched = not want_patch
+
         def _on_chunk(chunk):
+            nonlocal patched
             if not chunk:
                 return
             with track.sabr_cond:
                 if track.sabr_buf is None:
                     return
                 track.sabr_buf.extend(chunk)
+                if not patched:
+                    if (
+                        patch_opus_head_gain(track.sabr_buf, gain_db, info.get('mime'))
+                        or len(track.sabr_buf) >= _OPUS_SCAN_LIMIT
+                        or _WEBM_CLUSTER_ID in track.sabr_buf
+                    ):
+                        patched = True
                 cur_len = len(track.sabr_buf)
                 track.sabr_cond.notify_all()
                 # Prebuffer pauses once the initial window fills until playback demands more.
@@ -401,6 +513,9 @@ class AudioProxyManager(object):
                     with track.sabr_cond:
                         if track.sabr_buf is not None and not track.sabr_buf:
                             track.sabr_buf.extend(audio_bytes)
+                            if not patched:
+                                patch_opus_head_gain(track.sabr_buf, gain_db, info.get('mime'))
+                                patched = True
                             track.sabr_cond.notify_all()
         except Exception as exc:
             with track.sabr_cond:
@@ -416,6 +531,9 @@ class AudioProxyManager(object):
             buf = track.sabr_buf
             if (buf is None or len(buf) == 0) and audio_bytes:
                 buf = audio_bytes if isinstance(audio_bytes, bytearray) else bytearray(audio_bytes)
+            if buf is not None and not patched:
+                patch_opus_head_gain(buf, gain_db, info.get('mime'))
+                patched = True
             track.sabr_buf = None
             track.sabr_done = True
             if not track.cancel.is_set() and not self._closed.is_set() and buf:
@@ -511,11 +629,15 @@ class AudioProxyManager(object):
                 audio_bytes = self._sabr_fetcher(info, cancel_event=track.cancel)
             except Exception as exc:
                 return self._fallback_from_sabr(track, exc)
+            buf = audio_bytes if isinstance(audio_bytes, bytearray) else bytearray(audio_bytes)
+            gain_db = _finite_number(info.get('gain_db')) or 0.0
+            if abs(gain_db) >= 0.05:
+                patch_opus_head_gain(buf, gain_db, info.get('mime'))
             with self._lock:
                 if track.cancel.is_set() or self._closed.is_set():
                     raise ProxyError('download stopped')
-                track.head = audio_bytes
-                track.size = len(audio_bytes)
+                track.head = buf
+                track.size = len(buf)
             self._enforce_budget(keep_video_id=track.video_id)
             self._notify_resolved(track.video_id, info)
             return True
@@ -649,9 +771,15 @@ class AudioProxyManager(object):
                 chunks.append(chunk)
                 received += len(chunk)
             # Any bytes from the start serve a request; a short head is still a head.
+            head_buf = None
+            if chunks and not track.cancel.is_set():
+                head_buf = bytearray(b''.join(chunks))
+                gain_db = _finite_number(info.get('gain_db')) or 0.0
+                if abs(gain_db) >= 0.05:
+                    patch_opus_head_gain(head_buf, gain_db, info.get('mime'))
             with self._lock:
-                if chunks and not track.cancel.is_set():
-                    track.head = b''.join(chunks)
+                if head_buf is not None and not track.cancel.is_set():
+                    track.head = head_buf
             self._enforce_budget(keep_video_id=track.video_id)
         except _FAILURES:
             pass  # Only an optimization: the request itself opens upstream.
@@ -833,6 +961,10 @@ class AudioProxyManager(object):
     def _copy(self, handler, track, start, end, response=None):
         """Write upstream bytes start..end; reopen at the offset after a short or dropped answer."""
         offset = start
+        info = track.info or {}
+        gain_db = _finite_number(info.get('gain_db')) or 0.0
+        need_head_patch = bool(offset == 0 and abs(gain_db) >= 0.05 and _is_opus_mime(info.get('mime')))
+        head_pending = bytearray() if need_head_patch else None
         while offset <= end:
             if self._closed.is_set():
                 raise ProxyError('proxy closed')
@@ -850,11 +982,28 @@ class AudioProxyManager(object):
                         break
                     if not chunk:
                         break
+                    if head_pending is not None:
+                        head_pending.extend(chunk)
+                        offset += len(chunk)
+                        progressed = True
+                        if (
+                            patch_opus_head_gain(head_pending, gain_db, info.get('mime'))
+                            or len(head_pending) >= _OPUS_SCAN_LIMIT
+                            or _WEBM_CLUSTER_ID in head_pending
+                            or offset > end
+                        ):
+                            handler.wfile.write(bytes(head_pending))
+                            head_pending = None
+                        continue
                     handler.wfile.write(chunk)
                     offset += len(chunk)
                     progressed = True
             finally:
                 self._release(response)
                 response = None
+            if head_pending is not None and (offset > end or not progressed):
+                patch_opus_head_gain(head_pending, gain_db, info.get('mime'))
+                handler.wfile.write(bytes(head_pending))
+                head_pending = None
             if not progressed:
                 raise ProxyError('upstream sent no bytes')

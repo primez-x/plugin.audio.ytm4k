@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.4.5" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.0" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,13 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.4.5
+        <news>v0.5.0
+- Add lossless per-track volume normalization for Opus streams using YouTube loudness metadata (loudnessDb and trackAbsoluteLoudnessLkfs) applied through the RFC 7845 OpusHead output gain field with zero re-encoding.
+- Add Playback settings for Volume normalization (default On) and Target loudness level (default -23 LUFS to match TV shows and movies, with -20, -18, -16, and -14 LUFS options).
+- Never boost quiet tracks above 0 dB gain so peaks never clip, and apply a safe default attenuation when a track omits loudness metadata.
+- Speed up large track directory builds by removing intermediate URL dictionary allocations.
+
+v0.4.5
 - Fix background library refresh: opening a stale Liked Songs, Playlists, Albums, Artists, playlist, album, or artist page now really updates the cached copy, and a refresh requested while another refresh runs is no longer lost.
 - Show playlists, albums, and artists from cache only while the copy is recent; older copies load live again, and a playlist or album that became empty now shows as empty.
 - Remove songs you unliked on another device from Liked Songs at the next refresh instead of keeping them for up to a day.

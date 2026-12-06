@@ -11,7 +11,7 @@
 import json
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
 from models import normalize_track, valid_video_id
 import routes
@@ -383,18 +383,27 @@ def track_plugin_url(track, mode_override=''):
     mv_id = norm.get('video_counterpart_id') or ''
     if mv_id == norm['video_id'] or not valid_video_id(mv_id):
         mv_id = ''
-    return routes.build_url(
-        routes.PLUGIN_BASE,
-        'play',
-        video_id=norm['video_id'],
-        title=norm['title'],
-        artist=norm['artist'],
-        album=norm['album'],
-        duration=norm['duration'] or '',
-        thumb=norm['thumbnail'],
-        mode=mode_override,
-        mv_id=mv_id,
-    )
+    parts = ['video_id=' + quote_plus(str(norm['video_id']))]
+    title = norm.get('title')
+    if title:
+        parts.append('title=' + quote_plus(str(title)))
+    artist = norm.get('artist')
+    if artist:
+        parts.append('artist=' + quote_plus(str(artist)))
+    album = norm.get('album')
+    if album:
+        parts.append('album=' + quote_plus(str(album)))
+    duration = norm.get('duration')
+    if duration:
+        parts.append('duration=' + str(duration))
+    thumb = norm.get('thumbnail')
+    if thumb:
+        parts.append('thumb=' + quote_plus(str(thumb)))
+    if mode_override:
+        parts.append('mode=' + quote_plus(str(mode_override)))
+    if mv_id:
+        parts.append('mv_id=' + quote_plus(str(mv_id)))
+    return routes.PLUGIN_BASE + 'play?' + '&'.join(parts)
 
 
 def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=False):

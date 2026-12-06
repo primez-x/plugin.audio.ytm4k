@@ -198,6 +198,17 @@ class YTMService(object):
             self._setting('language', 'en'),
             self._setting('region', 'US'),
             bool(self.oauth.is_signed_in()),
+            self._setting_bool('volume_normalization', True),
+            self._setting('target_loudness', '-23'),
+        )
+
+    def _audio_gain_for(self, info):
+        enabled = self._setting_bool('volume_normalization', True)
+        target = self._setting('target_loudness', '-23')
+        return audio_proxy.compute_gain_db(
+            info.get('track_lufs') if isinstance(info, dict) else None,
+            target_lufs=target,
+            enabled=enabled,
         )
 
     def _sync_library_async(self, keys=None, force=False):
@@ -457,6 +468,7 @@ class YTMService(object):
                 resolver=self._resolve_audio,
                 fallback_resolver=self._resolve_standard_audio,
                 on_stream_resolved=self.ctrl.record_resolved_stream,
+                gain_calculator=self._audio_gain_for,
                 prebuffer_bytes=512 * 1024,
                 max_cache_tracks=3,
                 url_ttl=1800,
