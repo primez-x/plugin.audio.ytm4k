@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.1" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.2" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,11 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.1
+        <news>v0.5.2
+- Fix Artists in your library, which never refreshed because YouTube rejected the request. Artists now shows the artists you subscribe to.
+- Show your saved albums in Albums: YTM4K read each saved album as a playlist and left the list empty.
+
+v0.5.1
 - Start tracks without delay after the add-on was idle for hours or after a YouTube player update: YTM4K keeps the previous player data in use and updates the data in the background.
 - Prepare 256 kbps Premium playback at startup for every account that is not known to lack Premium, and keep 256 kbps playback after a network settings change.
 - Stop the extra 256 kbps request on every track for accounts without YouTube Premium.

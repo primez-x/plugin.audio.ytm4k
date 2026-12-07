@@ -621,8 +621,9 @@ def _tile(renderer):
     video_id, _, video_type = _watch_info(command)
     browse_id, page_type, params = _browse_info(command)
     content_id = _str(renderer.get('contentId'))
-    kind = _TILE_KINDS.get(_str(renderer.get('contentType'))) or _kind(
-        (browse_id, page_type, params), video_id, video_type, ('', '', ''))
+    # TV tiles have only VIDEO, PLAYLIST and CHANNEL types: a saved album is a PLAYLIST tile that opens an album page.
+    kind = _kind((browse_id, page_type, params), video_id, video_type, ('', '', '')) or _TILE_KINDS.get(
+        _str(renderer.get('contentType')))
     metadata = _dict(_get(renderer, 'metadata', 'tileMetadataRenderer'))
     runs = []
     for line in _list(metadata.get('lines')):
@@ -724,6 +725,16 @@ def _tv_grid(data):
     if not isinstance(grid, dict):
         grid = _get(content, 'gridRenderer')
     return grid if isinstance(grid, dict) else None
+
+
+def _tv_layout_name(data):
+    """Renderer name of a TVHTML5 page body, for the unknown-layout log line."""
+    content = _get(data, 'contents', 'tvBrowseRenderer', 'content')
+    node = _get(content, 'tvSurfaceContentRenderer', 'content') if isinstance(content, dict) else None
+    for candidate in (node, content, data.get('contents'), data):
+        if isinstance(candidate, dict) and candidate:
+            return next(iter(candidate))
+    return ''
 
 
 def _tv_next_token(data, _shelf_keys=None):
@@ -949,7 +960,7 @@ class YTMClient(object):
         self._opener = opener or _default_opener
         self._get_opener = get_opener
         self._log = log or (lambda msg: None)
-        self._tv_layout_logged = False
+        self._tv_layouts_logged = set()
 
     # --- Transport ---
 
@@ -1388,9 +1399,10 @@ class YTMClient(object):
             # TV library pages run to megabytes: read the tile grid instead of walking the whole response.
             grid = _tv_grid(page)
             if grid is None:
-                if not self._tv_layout_logged:
-                    self._tv_layout_logged = True
-                    self._log('Unknown TV library page layout for %s; parsing the whole response' % browse_id)
+                if browse_id not in self._tv_layouts_logged:
+                    self._tv_layouts_logged.add(browse_id)
+                    self._log('Unknown TV library page layout for %s (%s); parsing the whole response'
+                              % (browse_id, _tv_layout_name(page)))
                 raws = _items(page)
             else:
                 raws = _items(_list(grid.get('items')))
@@ -1439,7 +1451,9 @@ class YTMClient(object):
         return self._tv_collect('FEmusic_liked_albums', 'album', limit)
 
     def get_library_artists(self, limit=50):
-        return self._tv_collect('FEmusic_library_corpus_track_artists', 'artist', limit)
+        # TVHTML5 answers FEmusic_library_corpus_track_artists (the WEB_REMIX library artists) with HTTP 400;
+        # the TV artist list is the subscribed-artists page.
+        return self._tv_collect('FEmusic_library_corpus_artists', 'artist', limit)
 
     def _tv_action(self, endpoint, payload):
         token = self._tv_token()

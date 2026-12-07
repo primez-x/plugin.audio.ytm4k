@@ -744,7 +744,7 @@ class SignedInTests(unittest.TestCase):
             collection_item('UCuser', 'USER_CHANNEL', 'Channel', [run('Profile')])]}
         opener = FakeOpener((on('browse', browseId='FEmusic_liked_playlists'), playlists),
                             (on('browse', browseId='FEmusic_liked_albums'), albums),
-                            (on('browse', browseId='FEmusic_library_corpus_track_artists'), artists))
+                            (on('browse', browseId='FEmusic_library_corpus_artists'), artists))
         client = YTMClient(oauth=FakeOAuth(), opener=opener)
         self.assertEqual([(p['id'], p['type']) for p in client.get_library_playlists()],
                          [('PLmine', 'playlist'), ('PLtwo', 'playlist')])
@@ -752,6 +752,79 @@ class SignedInTests(unittest.TestCase):
         self.assertEqual([(a['id'], a['type']) for a in client.get_library_artists()],
                          [('UCartist', 'artist'), ('UCuser', 'artist')])
         self.assertEqual(len(client.get_library_playlists(limit=1)), 1)
+
+    # Failure modes of the TVHTML5 library pages (the zero-config OAuth token only works with TVHTML5):
+    # 1. Artists: the TV backend answers the WEB_REMIX-only id FEmusic_library_corpus_track_artists with
+    #    HTTP 400, so the whole lib:artists sync fails. The TV app's artist list is FEmusic_library_corpus_artists.
+    # 2. Albums: the TV client has only VIDEO, PLAYLIST and CHANNEL tile types, so a saved album arrives as a
+    #    PLAYLIST tile that opens an MPREb album page. Reading the tile type alone drops every album.
+    # 3. Playlist, channel and video tiles must keep their kinds; a tile without a browse target keeps its tile type.
+    # 4. An unknown page layout must be logged once per library page, with the renderer name, so that one
+    #    page's log line does not hide another page's.
+
+    @staticmethod
+    def _tv_page(items, token=None):
+        grid = {'items': items}
+        if token:
+            grid['continuations'] = [{'nextContinuationData': {'continuation': token}}]
+        return {'contents': {'tvBrowseRenderer': {'content': {'tvSurfaceContentRenderer': {
+            'content': {'gridRenderer': grid}}}}}}
+
+    def test_tv_library_artists_use_the_tv_artist_list(self):
+        rejected = urllib.error.HTTPError('u', 400, 'Bad Request', {}, None)
+        first = self._tv_page([
+            tile('TILE_CONTENT_TYPE_CHANNEL', 'UCa', 'Artist A', [['1.2M subscribers']],
+                 browse_nav('UCa', 'ARTIST'))], token='ART2')
+        more = {'continuationContents': {'gridContinuation': {'items': [
+            tile('TILE_CONTENT_TYPE_CHANNEL', 'UCb', 'Artist B', [['900K subscribers']], browse_nav('UCb'))]}}}
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_track_artists'), rejected),
+                            (on('browse', browseId='FEmusic_library_corpus_artists'), first),
+                            (on('browse', continuation='ART2'), more))
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_artists()
+        self.assertEqual([(a['id'], a['title'], a['type']) for a in artists],
+                         [('UCa', 'Artist A', 'artist'), ('UCb', 'Artist B', 'artist')])
+        self.assertEqual([c['body'].get('browseId') or c['body'].get('continuation') for c in opener.calls],
+                         ['FEmusic_library_corpus_artists', 'ART2'])
+
+    def test_tv_library_albums_read_album_tiles(self):
+        page = self._tv_page([
+            tile('TILE_CONTENT_TYPE_PLAYLIST', 'OLAK5uy_one', 'First Album', [['Band', '•', '2019']],
+                 browse_nav('MPREb_one', 'ALBUM')),
+            tile('TILE_CONTENT_TYPE_PLAYLIST', 'OLAK5uy_two', 'Second Album', [['Singer']],
+                 browse_nav('MPREb_two'))])
+        opener = FakeOpener((on('browse', browseId='FEmusic_liked_albums'), page))
+        albums = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_albums()
+        self.assertEqual([(a['id'], a['title'], a['type']) for a in albums],
+                         [('MPREb_one', 'First Album', 'album'), ('MPREb_two', 'Second Album', 'album')])
+        self.assertEqual(albums[0]['year'], 2019)
+
+    def test_tv_tile_kinds(self):
+        def kind(content_type, content_id, command):
+            return innertube._tile(tile(content_type, content_id, 'T', [], command)['tileRenderer'])['kind']
+
+        self.assertEqual(kind('TILE_CONTENT_TYPE_PLAYLIST', 'PLx', browse_nav('VLPLx')), 'playlist')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_PLAYLIST', 'PLx', browse_nav('VLPLx', 'PLAYLIST')), 'playlist')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_PLAYLIST', 'PLx', {}), 'playlist')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_PLAYLIST', 'x', browse_nav('MPREb_x', 'ALBUM')), 'album')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_CHANNEL', 'UCx', browse_nav('UCx')), 'artist')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_CHANNEL', 'UCx', {}), 'artist')
+        self.assertEqual(kind('TILE_CONTENT_TYPE_VIDEO', vid('v'), watch_nav(vid('v'))), 'track')
+
+    def test_unknown_tv_layout_is_logged_once_per_library_page(self):
+        odd = {'contents': {'tvBrowseRenderer': {'content': {'tvSurfaceContentRenderer': {
+            'content': {'sectionListRenderer': {'contents': []}}}}}}}
+        opener = FakeOpener((on('browse', browseId='FEmusic_liked_albums'), odd),
+                            (on('browse', browseId='FEmusic_liked_playlists'), odd))
+        logs = []
+        client = YTMClient(oauth=FakeOAuth(), opener=opener, log=logs.append)
+        for _ in range(2):
+            self.assertEqual(client.get_library_albums(), [])
+            self.assertEqual(client.get_library_playlists(), [])
+        self.assertEqual(logs, [
+            'Unknown TV library page layout for FEmusic_liked_albums (sectionListRenderer); '
+            'parsing the whole response',
+            'Unknown TV library page layout for FEmusic_liked_playlists (sectionListRenderer); '
+            'parsing the whole response'])
 
     def test_rate_and_subscribe_endpoints(self):
         opener = FakeOpener((lambda call: True, {}))
