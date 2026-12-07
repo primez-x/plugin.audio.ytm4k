@@ -18,6 +18,7 @@
     SPDX-License-Identifier: GPL-2.0-only
 """
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import io
 import json
@@ -38,6 +39,8 @@ TV_URL = 'https://www.youtube.com/youtubei/v1/{endpoint}?alt=json'
 PLAYER_URL = 'https://www.youtube.com/youtubei/v1/{endpoint}?key={key}&prettyPrint=false'
 TIMEOUT = 15
 MAX_PAGES = 50
+# Tab content requests of one tabbed TV library page (the pages of each tab are not counted).
+MAX_TV_TABS = 8
 _WORKERS = 8
 
 # Public InnerTube client keys (shipped in YouTube's own clients; these are
@@ -198,6 +201,8 @@ _YEAR_RE = re.compile(r'^(?:19|20)\d{2}$')
 _COUNT_RE = re.compile(r'^\d[\d.,\s]*[KMB]?\s', re.IGNORECASE)
 _SQUARE_ART_RE = re.compile(r'=w(\d+)-h\1(?=\D|$)')
 _ALBUM_PLAYLIST_RE = re.compile(r'OLAK5uy_[A-Za-z0-9_-]+')
+_CHANNEL_ID_RE = re.compile(r'UC[A-Za-z0-9_-]{22}')
+_KEY_RE = re.compile(r'^[A-Za-z][A-Za-z0-9]*$')
 _SONGS_CHART_RE = re.compile(r'\bsongs?\b', re.IGNORECASE)
 _VIDEOS_CHART_RE = re.compile(r'\bvideos?\b', re.IGNORECASE)
 _TRENDING_CHART_RE = re.compile(r'\btrending\b', re.IGNORECASE)
@@ -720,6 +725,9 @@ def _tv_grid(data):
     grid = _get(data, 'continuationContents', 'gridContinuation')
     if isinstance(grid, dict):
         return grid
+    grid = _get(data, 'continuationContents', 'tvSurfaceContentContinuation', 'content', 'gridRenderer')
+    if isinstance(grid, dict):
+        return grid
     content = _get(data, 'contents', 'tvBrowseRenderer', 'content')
     grid = _get(content, 'tvSurfaceContentRenderer', 'content', 'gridRenderer')
     if not isinstance(grid, dict):
@@ -738,11 +746,131 @@ def _tv_layout_name(data):
 
 
 def _tv_next_token(data, _shelf_keys=None):
-    """Next-page token of a TVHTML5 library page: the grid's own token, else the generic walk."""
+    """Next-page token of a TVHTML5 library page: the grid's or the selected tab's token, else the generic walk."""
     grid = _tv_grid(data)
-    if grid is None:
+    if grid is not None:
+        return _shelf_token(grid, grid.get('items'))
+    tabs = _tv_tabs(data)
+    if tabs is None:
         return _next_token(data, None)
-    return _shelf_token(grid, grid.get('items'))
+    for tab in tabs:
+        body = _tv_tab_body(tab) if tab.get('selected') is True else None
+        if body:
+            return _tv_body_token(body)
+    return '', False
+
+
+def _tv_tabs(data):
+    """Tab renderers of a tabbed TVHTML5 page (tvSecondaryNavRenderer), or None for another layout."""
+    nav = _get(data, 'contents', 'tvBrowseRenderer', 'content', 'tvSecondaryNavRenderer')
+    if not isinstance(nav, dict):
+        return None
+    tabs = []
+    for section in _list(nav.get('sections')):
+        for tab in _list(_get(section, 'tvSecondaryNavSectionRenderer', 'tabs')):
+            renderer = _get(tab, 'tabRenderer') or _get(tab, 'expandableTabRenderer')
+            if isinstance(renderer, dict):
+                tabs.append(renderer)
+    return tabs
+
+
+def _tv_tab_body(tab):
+    """Inline content of a tab, or None when the tab loads the content on demand."""
+    content = _dict(tab.get('content'))
+    surface = content.get('tvSurfaceContentRenderer')
+    body = _get(surface, 'content') if isinstance(surface, dict) else content
+    return body if isinstance(body, dict) and body else None
+
+
+def _tv_body_token(body):
+    """Return (token, legacy) for the next page of a tab's inline content."""
+    grid = body.get('gridRenderer')
+    if isinstance(grid, dict):
+        return _shelf_token(grid, grid.get('items'))
+    return _next_token(body, None)
+
+
+def _tv_tab_requests(tab, browse_id):
+    """Requests that load a tab's content: the TV app's reload continuation, then the tab's browse endpoint.
+
+    Only tabs of the same library page qualify; a tab that opens another page lists other items.
+    """
+    requests = []
+    reload_token = _str(_get(tab, 'content', 'tvSurfaceContentRenderer', 'continuation',
+                             'reloadContinuationData', 'continuation'))
+    if reload_token:
+        requests.append({'continuation': reload_token})
+    tab_id, _, params = _browse_info(tab.get('endpoint'))
+    if tab_id == browse_id and params:
+        requests.append({'browseId': tab_id, 'params': params})
+    return requests
+
+
+def _params_text(params):
+    """Base64 protobuf browse params as Latin-1 text, to find an ID inside; '' when params do not decode."""
+    raw = urllib.parse.unquote(params)
+    try:
+        return base64.urlsafe_b64decode(raw + '=' * (-len(raw) % 4)).decode('latin-1')
+    except ValueError:
+        return ''
+
+
+def _tv_tab_item(tab):
+    """Item of a tab that stands for one channel (TV subscriptions layout), else None for a section tab.
+
+    A channel tab has the channel's thumbnail; the tab endpoint opens the channel, or the list page with the
+    channel ID in the params. The item has no kind when the tab names no channel.
+    """
+    thumbnails = _thumbs(tab.get('thumbnail'))
+    if not thumbnails:
+        return None
+    browse_id, page_type, params = _browse_info(tab.get('endpoint'))
+    kind = _browse_kind(browse_id, page_type)
+    if not kind:
+        match = _CHANNEL_ID_RE.search(_params_text(params))
+        browse_id, kind, params = (match.group(0), 'artist', '') if match else ('', '', '')
+    title = _str(tab.get('title')) or _text(tab.get('title'))
+    return _raw(kind, title, _parse_runs([]), thumbnails, browse_id=browse_id, params=params)
+
+
+_SKELETON_SKIP = frozenset(('responseContext', 'frameworkUpdates', 'trackingParams', 'clickTrackingParams',
+                            'loggingDirectives', 'accessibility', 'accessibilityData', 'thumbnails'))
+
+
+def _skeleton(node, depth):
+    """Key names and list lengths of a JSON tree (first list entry only), without any values."""
+    if isinstance(node, list):
+        return '[%d]%s' % (len(node), _skeleton(node[0], depth) if node else '')
+    if not isinstance(node, dict) or depth <= 0:
+        return ''
+    parts = [(key if _KEY_RE.match(key) else '?') + _skeleton(value, depth - 1)
+             for key, value in node.items()
+             if key not in _SKELETON_SKIP and isinstance(value, (dict, list))]
+    return '{%s}' % ','.join(parts) if parts else ''
+
+
+def _tv_structure(data):
+    """Structure of a TV library page for the log, with no user data: key names, list lengths and tab facts.
+
+    Tab titles are not logged: in the subscriptions layout every tab title is a channel name.
+    """
+    body = _get(data, 'contents', 'tvBrowseRenderer', 'content')
+    text = _skeleton(body if isinstance(body, dict) else data, 11)
+    if len(text) > 1500:
+        text = text[:1500] + '...'
+    tabs = _tv_tabs(data)
+    if tabs is None:
+        return text
+    facts = []
+    for index, tab in enumerate(tabs[:30]):
+        tab_id, _, params = _browse_info(tab.get('endpoint'))
+        body = _tv_tab_body(tab)
+        facts.append('#%d selected=%d thumbnail=%d content=%s reload=%d browse=%s params=%d' % (
+            index, tab.get('selected') is True, bool(_thumbs(tab.get('thumbnail'))),
+            next(iter(body)) if body else '-',
+            bool(_get(tab, 'content', 'tvSurfaceContentRenderer', 'continuation', 'reloadContinuationData')),
+            tab_id if tab_id.startswith('FE') else (tab_id[:2] + '*' if tab_id else '-'), bool(params)))
+    return '%s; tabs=%d: %s' % (text, len(tabs), ', '.join(facts))
 
 
 def _header(data):
@@ -960,7 +1088,7 @@ class YTMClient(object):
         self._opener = opener or _default_opener
         self._get_opener = get_opener
         self._log = log or (lambda msg: None)
-        self._tv_layouts_logged = set()
+        self._tv_logged = set()
 
     # --- Transport ---
 
@@ -1393,19 +1521,8 @@ class YTMClient(object):
             return []
         kinds = ('artist', 'channel') if kind == 'artist' else (kind,)
         known = stop_ids if isinstance(stop_ids, (set, frozenset)) else (set(stop_ids) if stop_ids else None)
-        out, seen = [], set()
-        for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token,
-                                next_token=_tv_next_token):
-            # TV library pages run to megabytes: read the tile grid instead of walking the whole response.
-            grid = _tv_grid(page)
-            if grid is None:
-                if browse_id not in self._tv_layouts_logged:
-                    self._tv_layouts_logged.add(browse_id)
-                    self._log('Unknown TV library page layout for %s (%s); parsing the whole response'
-                              % (browse_id, _tv_layout_name(page)))
-                raws = _items(page)
-            else:
-                raws = _items(_list(grid.get('items')))
+        out, seen, first = [], set(), []
+        for raws in self._tv_batches(browse_id, kinds, token, first):
             page_count = 0
             page_new = 0
             for raw in raws:
@@ -1422,7 +1539,81 @@ class YTMClient(object):
                         return out
             if known is not None and page_count > 0 and page_new == 0:
                 return out
+        if not out and first and browse_id not in self._tv_logged:
+            self._tv_logged.add(browse_id)
+            self._log('TV library page %s returned no items; structure: %s' % (browse_id, _tv_structure(first[0])))
         return out
+
+    def _tv_batches(self, browse_id, kinds, token, first):
+        """Yield the item lists of a TV library page, one per grid page or tab page; keep the first response."""
+        for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token,
+                                next_token=_tv_next_token):
+            if not first:
+                first.append(page)
+            # TV library pages run to megabytes: read the tile grid instead of walking the whole response.
+            grid = _tv_grid(page)
+            if grid is not None:
+                yield _items(_list(grid.get('items')))
+                continue
+            tabs = _tv_tabs(page)
+            if tabs is not None:
+                yield from self._tv_tab_batches(browse_id, tabs, kinds, token)
+                return
+            if browse_id not in self._tv_logged:
+                self._tv_logged.add(browse_id)
+                self._log('Unknown TV library page layout for %s (%s); parsing the whole response; structure: %s'
+                          % (browse_id, _tv_layout_name(page), _tv_structure(page)))
+            yield _items(page)
+
+    def _tv_tab_batches(self, browse_id, tabs, kinds, token):
+        """Yield the item lists of a tabbed TV library page (tvSecondaryNavRenderer)."""
+        channels = []
+        sections = []
+        for tab in tabs:
+            item = _tv_tab_item(tab)
+            if item is None:
+                sections.append(tab)
+            elif item['kind'] in kinds and item['id']:
+                channels.append(item)
+        if channels:
+            # The TV subscriptions layout: the tabs are the list, and each section tab ("All") is their feed.
+            yield channels
+        requested = set()
+        for tab in sections:
+            body = _tv_tab_body(tab)
+            if body is not None:
+                raws = _items(body)
+                yield raws
+                continuation = _tv_body_token(body)[0]
+                if continuation and any(raw['kind'] in kinds for raw in raws):
+                    yield from self._tv_tab_pages({'continuation': continuation}, kinds, token)
+                continue
+            if channels:
+                continue
+            for payload in _tv_tab_requests(tab, browse_id):
+                key = json.dumps(payload, sort_keys=True)
+                if key in requested or len(requested) >= MAX_TV_TABS:
+                    break
+                requested.add(key)
+                pages = self._tv_tab_pages(payload, kinds, token)
+                try:
+                    raws = next(pages, None)
+                except InnertubeError as exc:
+                    self._log('TV library tab of %s did not load: %s' % (browse_id, exc))
+                    continue
+                if raws is not None:
+                    yield raws
+                    yield from pages
+                break
+
+    def _tv_tab_pages(self, payload, kinds, token):
+        """Yield the item lists of one tab's content while the pages hold items of the wanted kinds."""
+        for page in self._pages('tvhtml5', 'browse', payload, None, token=token, next_token=_tv_next_token):
+            grid = _tv_grid(page)
+            raws = _items(_list(grid.get('items'))) if grid is not None else _items(page)
+            yield raws
+            if not any(raw['kind'] in kinds for raw in raws):
+                return
 
     def get_liked_songs(self, limit=100, stop_ids=None):
         if not self._signed_in():

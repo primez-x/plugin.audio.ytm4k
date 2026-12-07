@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 import threading
@@ -822,9 +823,164 @@ class SignedInTests(unittest.TestCase):
             self.assertEqual(client.get_library_playlists(), [])
         self.assertEqual(logs, [
             'Unknown TV library page layout for FEmusic_liked_albums (sectionListRenderer); '
-            'parsing the whole response',
+            'parsing the whole response; structure: '
+            '{tvSurfaceContentRenderer{content{sectionListRenderer{contents[0]}}}}',
             'Unknown TV library page layout for FEmusic_liked_playlists (sectionListRenderer); '
-            'parsing the whole response'])
+            'parsing the whole response; structure: '
+            '{tvSurfaceContentRenderer{content{sectionListRenderer{contents[0]}}}}'])
+
+    # Failure modes of a tabbed TVHTML5 library page (tvSecondaryNavRenderer, as the TV artist list):
+    # 5. A tab loads the tab content on demand, so a walk of the first response finds no tiles: the tab's
+    #    browse endpoint (browseId + params) or the tab's reload continuation must be requested.
+    # 6. Only tabs of the same library page are requested, each once and only a few: a tab that opens another
+    #    page (for example liked songs) would import that page's channels as library artists.
+    # 7. In the TV subscriptions layout every tab stands for one channel. Those tabs are the artists; a
+    #    request per channel tab would read the channel's own feed (and the related channels) instead.
+    # 8. Several tabs can carry inline grids with their own continuations; each grid must be read in full.
+    # 9. A page with no items must log the page structure once per library page, without titles, names,
+    #    thumbnails or IDs of the user's items.
+
+    @staticmethod
+    def _nav_page(*tabs):
+        return {'contents': {'tvBrowseRenderer': {'content': {'tvSecondaryNavRenderer': {'sections': [
+            {'tvSecondaryNavSectionRenderer': {'tabs': [{'tabRenderer': tab} for tab in tabs]}}]}}}}}
+
+    @staticmethod
+    def _nav_tab(title, endpoint=None, items=None, token=None, reload=None, selected=False, thumbnail=None):
+        tab = {'title': title}
+        if selected:
+            tab['selected'] = True
+        if endpoint:
+            tab['endpoint'] = endpoint
+        if thumbnail:
+            tab['thumbnail'] = {'thumbnails': [{'url': thumbnail, 'width': 88, 'height': 88}]}
+        surface = {}
+        if items is not None:
+            grid = {'items': items}
+            if token:
+                grid['continuations'] = [{'nextContinuationData': {'continuation': token}}]
+            surface['content'] = {'gridRenderer': grid}
+        if reload:
+            surface['continuation'] = {'reloadContinuationData': {'continuation': reload}}
+        if surface:
+            tab['content'] = {'tvSurfaceContentRenderer': surface}
+        return tab
+
+    @staticmethod
+    def _channel(channel_id, name):
+        return tile('TILE_CONTENT_TYPE_CHANNEL', channel_id, name, [['1M subscribers']], browse_nav(channel_id))
+
+    def test_tv_artist_tabs_read_every_inline_grid(self):
+        page = self._nav_page(
+            self._nav_tab('Recent', browse_nav('FEmusic_library_corpus_artists'), selected=True,
+                          items=[self._channel('UCa', 'Artist A')], token='A2'),
+            self._nav_tab('A-Z', browse_nav('FEmusic_library_corpus_artists', params='AZ'),
+                          items=[self._channel('UCb', 'Artist B')], token='B2'))
+        more_a = {'continuationContents': {'gridContinuation': {'items': [self._channel('UCc', 'Artist C')]}}}
+        more_b = {'continuationContents': {'gridContinuation': {'items': [self._channel('UCd', 'Artist D')]}}}
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_artists'), page),
+                            (on('browse', continuation='A2'), more_a),
+                            (on('browse', continuation='B2'), more_b))
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_artists()
+        self.assertEqual(sorted(a['id'] for a in artists), ['UCa', 'UCb', 'UCc', 'UCd'])
+        self.assertTrue(all(a['type'] == 'artist' for a in artists))
+        self.assertEqual(sorted(c['body'].get('browseId') or c['body'].get('continuation') for c in opener.calls),
+                         ['A2', 'B2', 'FEmusic_library_corpus_artists'])
+
+    def test_tv_artist_tab_without_content_is_browsed_once_with_its_params(self):
+        page = self._nav_page(
+            self._nav_tab('All', browse_nav('FEmusic_library_corpus_artists'), selected=True,
+                          items=[tile('TILE_CONTENT_TYPE_VIDEO', vid('v'), 'Song', [['Singer']], watch_nav(vid('v')))]),
+            self._nav_tab('Artists', browse_nav('FEmusic_library_corpus_artists', params='TAB2')),
+            self._nav_tab('Artists again', browse_nav('FEmusic_library_corpus_artists', params='TAB2')),
+            self._nav_tab('Liked songs', browse_nav('FEmusic_liked_videos')),
+            self._nav_tab('Channel', browse_nav('UCelsewhere')))
+        tab_page = self._tv_page([self._channel('UCa', 'Artist A')], token='T2')
+        more = {'continuationContents': {'gridContinuation': {'items': [self._channel('UCb', 'Artist B')]}}}
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_artists', params='TAB2'), tab_page),
+                            (on('browse', browseId='FEmusic_library_corpus_artists', params=None), page),
+                            (on('browse', continuation='T2'), more))
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_artists()
+        self.assertEqual([(a['id'], a['title'], a['type']) for a in artists],
+                         [('UCa', 'Artist A', 'artist'), ('UCb', 'Artist B', 'artist')])
+        self.assertEqual([(c['body'].get('browseId'), c['body'].get('params'), c['body'].get('continuation'))
+                          for c in opener.calls],
+                         [('FEmusic_library_corpus_artists', None, None),
+                          ('FEmusic_library_corpus_artists', 'TAB2', None),
+                          (None, None, 'T2')])
+
+    def test_tv_artist_tab_reload_continuation_is_requested(self):
+        page = self._nav_page(self._nav_tab('Artists', browse_nav('FEmusic_library_corpus_artists', params='P'),
+                                            reload='RELOAD1', selected=True))
+        surface = {'continuationContents': {'tvSurfaceContentContinuation': {'content': {'gridRenderer': {
+            'items': [self._channel('UCa', 'Artist A')],
+            'continuations': [{'nextContinuationData': {'continuation': 'R2'}}]}}}}}
+        more = {'continuationContents': {'gridContinuation': {'items': [self._channel('UCb', 'Artist B')]}}}
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_artists', params=None), page),
+                            (on('browse', continuation='RELOAD1'), surface),
+                            (on('browse', continuation='R2'), more))
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_artists()
+        self.assertEqual([a['id'] for a in artists], ['UCa', 'UCb'])
+        self.assertEqual([c['body'].get('browseId') or c['body'].get('continuation') for c in opener.calls],
+                         ['FEmusic_library_corpus_artists', 'RELOAD1', 'R2'])
+
+    def test_tv_tab_requests_are_bounded_and_a_failed_reload_falls_back_to_the_endpoint(self):
+        rejected = urllib.error.HTTPError('u', 400, 'Bad Request', {}, None)
+        tabs = [self._nav_tab('Artists', browse_nav('FEmusic_library_corpus_artists', params='P0'),
+                              reload='BROKEN', selected=True)]
+        tabs += [self._nav_tab('Tab %d' % i, browse_nav('FEmusic_library_corpus_artists', params='P%d' % i))
+                 for i in range(1, 20)]
+        empty = self._tv_page([])
+        opener = FakeOpener((on('browse', continuation='BROKEN'), rejected),
+                            (on('browse', browseId='FEmusic_library_corpus_artists', params='P0'),
+                             self._tv_page([self._channel('UCa', 'Artist A')])),
+                            (on('browse', browseId='FEmusic_library_corpus_artists', params=None),
+                             self._nav_page(*tabs)),
+                            (on('browse', browseId='FEmusic_library_corpus_artists'), empty))
+        logs = []
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener, log=logs.append).get_library_artists()
+        self.assertEqual([a['id'] for a in artists], ['UCa'])
+        requests = [c['body'].get('params') or c['body'].get('continuation') for c in opener.calls[1:]]
+        self.assertEqual(requests, ['BROKEN', 'P0'] + ['P%d' % i for i in range(1, innertube.MAX_TV_TABS - 1)])
+        self.assertEqual(logs, ['TV library tab of FEmusic_library_corpus_artists did not load: '
+                                'tvhtml5 browse request failed: HTTP Error 400: Bad Request'])
+
+    def test_tv_channel_tabs_are_the_artists(self):
+        channel_b = 'UC' + 'b' * 22
+        params_b = urllib.parse.quote(base64.b64encode(b'\x12\x18' + channel_b.encode() + b'\x18\x01').decode())
+        page = self._nav_page(
+            self._nav_tab('All', browse_nav('FEmusic_library_corpus_artists'), reload='ALL', selected=True),
+            self._nav_tab('Artist A', browse_nav('UCa'), thumbnail='https://yt3.ggpht.com/a=s88'),
+            self._nav_tab('Artist B', browse_nav('FEmusic_library_corpus_artists', params=params_b),
+                          thumbnail='https://yt3.ggpht.com/b=s88'))
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_artists'), page))
+        artists = YTMClient(oauth=FakeOAuth(), opener=opener).get_library_artists()
+        self.assertEqual([(a['id'], a['title'], a['type']) for a in artists],
+                         [('UCa', 'Artist A', 'artist'), (channel_b, 'Artist B', 'artist')])
+        self.assertTrue(artists[0]['thumbnail'].startswith('https://yt3.ggpht.com/a'))
+        self.assertEqual(len(opener.calls), 1)
+
+    def test_empty_tv_library_page_logs_its_structure_once_without_user_data(self):
+        page = self._nav_page(
+            self._nav_tab('Recent', browse_nav('FEmusic_library_corpus_artists'), selected=True,
+                          items=[tile('TILE_CONTENT_TYPE_VIDEO', vid('secret'), 'Secret Song', [['Secret Singer']],
+                                      watch_nav(vid('secret')))]),
+            self._nav_tab('Private Artist', browse_nav('FEmusic_library_corpus_artists', params='SECRETPARAMS'),
+                          thumbnail='https://secret.example/avatar.jpg'),
+            self._nav_tab('Liked songs', browse_nav('FEmusic_liked_videos')))
+        opener = FakeOpener((on('browse', browseId='FEmusic_library_corpus_artists'), page))
+        logs = []
+        client = YTMClient(oauth=FakeOAuth(), opener=opener, log=logs.append)
+        self.assertEqual(client.get_library_artists(), [])
+        self.assertEqual(client.get_library_artists(), [])
+        self.assertEqual(len(logs), 1)
+        line = logs[0]
+        self.assertTrue(line.startswith('TV library page FEmusic_library_corpus_artists returned no items; '
+                                        'structure: {tvSecondaryNavRenderer{sections[1]'), line)
+        self.assertIn('tabs=3', line)
+        self.assertIn('FEmusic_liked_videos', line)
+        for private in ('Secret', 'secret', 'SECRETPARAMS', 'Private', vid('secret'), 'Recent', 'Liked songs'):
+            self.assertNotIn(private, line)
 
     def test_rate_and_subscribe_endpoints(self):
         opener = FakeOpener((lambda call: True, {}))

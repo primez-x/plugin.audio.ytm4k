@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.2" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.3" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,10 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.2
+        <news>v0.5.3
+- Fix Artists in your library, which stayed empty: YouTube sends the artists you subscribe to as a page with tabs, and YTM4K now reads every tab.
+
+v0.5.2
 - Fix Artists in your library, which never refreshed because YouTube rejected the request. Artists now shows the artists you subscribe to.
 - Show your saved albums in Albums: YTM4K read each saved album as a playlist and left the list empty.
 
