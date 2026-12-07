@@ -633,6 +633,28 @@ class YTMController(object):
         self.sync_auth_settings(now=ts)
         return self.get_auth_summary(now=ts)
 
+    def recheck_premium(self, now=None):
+        """Probe 256 kbps access with the known Premium track and store a definitive answer.
+
+        Errors and inconclusive answers change nothing. A stored answer also restarts the verification TTL,
+        because the probe used the live session successfully.
+        """
+        probe_fn = getattr(self.client, 'probe_premium_audio', None)
+        if not callable(probe_fn):
+            return 'unknown'
+        result = str(probe_fn() or 'unknown')
+        if result not in ('yes', 'no'):
+            return result
+        profile = self.store.get_kv(AUTH_PROFILE_KV_KEY)
+        if not isinstance(profile, dict) or profile.get('status') not in ('valid', 'partial'):
+            return result
+        updated = dict(profile, premium=result, checked_at=time.time() if now is None else now)
+        self.store.set_kv(AUTH_PROFILE_KV_KEY, updated)
+        self.invalidate_auth_summary()
+        if profile.get('premium') != result:
+            self.sync_auth_settings()
+        return result
+
     def format_account_report(self, summary=None):
         """Format a clear plain-English account and quality report for Kodi textviewer."""
         s = summary or self.get_auth_summary()
@@ -822,7 +844,8 @@ class YTMController(object):
         cached = self.store.cache_get(key)
         if cached is not None:
             return cached
-        data = self.client.get_charts(country=region)
+        # Callers render the song chart (the video chart only when no song chart exists).
+        data = self.client.get_charts(country=region, videos=False)
         if data and (data.get('songs') or data.get('videos')):
             self.store.cache_set(key, data, ttl=CHARTS_TTL)
         return data
@@ -976,8 +999,82 @@ class YTMController(object):
         ts = time.time() if now is None else now
         all_lib_keys = ('lib:liked', 'lib:playlists', 'lib:albums', 'lib:artists')
         target_keys = tuple(keys) if keys else all_lib_keys
-        signed_in = self.oauth.is_signed_in()
-        if signed_in and 'lib:liked' in target_keys:
+        if self.oauth.is_signed_in():
+            chains = [key for key in all_lib_keys if key in target_keys]
+            if len(chains) > 1:
+                get_token = getattr(self.oauth, 'get_access_token', None)
+                if callable(get_token):
+                    # Refresh an expired token once here instead of once per parallel chain.
+                    try:
+                        get_token()
+                    except Exception:
+                        pass
+            # The chains wait mostly on the network, so parallel chains overlap the waits.
+            # Every thread uses a separate SQLite connection.
+            results = {}
+
+            def _run(key):
+                try:
+                    results[key] = self._sync_library_key(key, force, ts)
+                except Exception as exc:
+                    self._log('Background %s sync failed: %s' % (key, exc))
+
+            workers = [threading.Thread(target=_run, args=(key,), name='ytm4k-lib-sync-%s' % key[4:], daemon=True)
+                       for key in chains[1:]]
+            for worker in workers:
+                worker.start()
+            if chains:
+                _run(chains[0])
+            for worker in workers:
+                worker.join()
+            for key in chains:
+                counts.update(results.get(key) or {})
+
+        for key in target_keys:
+            if key in all_lib_keys or not isinstance(key, str):
+                continue
+            if key.startswith('playlist:'):
+                pid = key[len('playlist:'):]
+                if pid and not pid.startswith('LOCAL_'):
+                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                    if force or not cur_fresh:
+                        try:
+                            data = self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT)
+                            if isinstance(data, dict):
+                                self.store.cache_set(key, data, ttl=HOME_TTL, now=ts)
+                                counts[key] = len(data.get('tracks') or [])
+                        except Exception as exc:
+                            self._log('Background %s sync failed: %s' % (key, exc))
+            elif key.startswith('album:'):
+                bid = key[len('album:'):]
+                if bid:
+                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                    if force or not cur_fresh:
+                        try:
+                            data = self.client.get_album(bid)
+                            if isinstance(data, dict):
+                                self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
+                                counts[key] = len(data.get('tracks') or [])
+                        except Exception as exc:
+                            self._log('Background %s sync failed: %s' % (key, exc))
+            elif key.startswith('artist:'):
+                cid = key[len('artist:'):]
+                if cid:
+                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+                    if force or not cur_fresh:
+                        try:
+                            data = self.client.get_artist(cid)
+                            if isinstance(data, dict):
+                                self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
+                                counts[key] = 1
+                        except Exception as exc:
+                            self._log('Background %s sync failed: %s' % (key, exc))
+        return counts
+
+    def _sync_library_key(self, key, force, ts):
+        """Sync one signed-in library list (lib:liked, lib:playlists, lib:albums, lib:artists); return counts."""
+        counts = {}
+        if key == 'lib:liked':
             entry, is_fresh = self.store.cache_get_stale('lib:liked', now=ts)
             need_liked = force or (not is_fresh) or (not isinstance(entry, dict)) or (not entry.get('complete'))
             if need_liked and callable(getattr(self.client, 'get_liked_songs', None)):
@@ -1037,66 +1134,23 @@ class YTMController(object):
                     self.store.cache_set('lib:liked', payload, ttl=LIBRARY_TTL, now=ts)
                 except Exception as exc:
                     self._log('Background liked songs sync failed: %s' % exc)
-
-        if signed_in:
-            for key, attr in (
-                ('lib:playlists', 'get_library_playlists'),
-                ('lib:albums', 'get_library_albums'),
-                ('lib:artists', 'get_library_artists'),
-            ):
-                if key not in target_keys:
-                    continue
-                fn = getattr(self.client, attr, None)
-                if not callable(fn):
-                    continue
-                cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
-                if force or (not cur_fresh) or (not isinstance(cur, list)):
-                    try:
-                        items = list(fn(limit=LIBRARY_COLLECTION_LIMIT) or [])
-                        self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=ts)
-                        counts[key] = len(items)
-                    except Exception as exc:
-                        self._log('Background %s sync failed: %s' % (key, exc))
-
-        for key in target_keys:
-            if key in all_lib_keys or not isinstance(key, str):
-                continue
-            if key.startswith('playlist:'):
-                pid = key[len('playlist:'):]
-                if pid and not pid.startswith('LOCAL_'):
-                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
-                    if force or not cur_fresh:
-                        try:
-                            data = self.client.get_playlist(pid, limit=PLAYLIST_TRACK_LIMIT)
-                            if isinstance(data, dict):
-                                self.store.cache_set(key, data, ttl=HOME_TTL, now=ts)
-                                counts[key] = len(data.get('tracks') or [])
-                        except Exception as exc:
-                            self._log('Background %s sync failed: %s' % (key, exc))
-            elif key.startswith('album:'):
-                bid = key[len('album:'):]
-                if bid:
-                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
-                    if force or not cur_fresh:
-                        try:
-                            data = self.client.get_album(bid)
-                            if isinstance(data, dict):
-                                self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
-                                counts[key] = len(data.get('tracks') or [])
-                        except Exception as exc:
-                            self._log('Background %s sync failed: %s' % (key, exc))
-            elif key.startswith('artist:'):
-                cid = key[len('artist:'):]
-                if cid:
-                    _cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
-                    if force or not cur_fresh:
-                        try:
-                            data = self.client.get_artist(cid)
-                            if isinstance(data, dict):
-                                self.store.cache_set(key, data, ttl=CATALOG_TTL, now=ts)
-                                counts[key] = 1
-                        except Exception as exc:
-                            self._log('Background %s sync failed: %s' % (key, exc))
+            return counts
+        attr = {
+            'lib:playlists': 'get_library_playlists',
+            'lib:albums': 'get_library_albums',
+            'lib:artists': 'get_library_artists',
+        }[key]
+        fn = getattr(self.client, attr, None)
+        if not callable(fn):
+            return counts
+        cur, cur_fresh = self.store.cache_get_stale(key, now=ts)
+        if force or (not cur_fresh) or (not isinstance(cur, list)):
+            try:
+                items = list(fn(limit=LIBRARY_COLLECTION_LIMIT) or [])
+                self.store.cache_set(key, items, ttl=LIBRARY_TTL, now=ts)
+                counts[key] = len(items)
+            except Exception as exc:
+                self._log('Background %s sync failed: %s' % (key, exc))
         return counts
 
     def get_library(self):
@@ -1342,7 +1396,7 @@ class YTMController(object):
             muted=data.get('muted'),
         )
 
-    def set_playback_mode(self, mode, reopen=True):
+    def set_playback_mode(self, mode, reopen=True, hand_off=None):
         old_mode = self.playback_mode()
         new_mode = normalize_playback_mode(mode)
         self.set_setting('playback_mode', new_mode)
@@ -1372,15 +1426,16 @@ class YTMController(object):
                     tracks,
                     start_index=q_idx,
                     playback_mode=new_mode,
+                    hand_off=hand_off,
                 )
                 if resume_pos >= 2.0:
                     kodi_bridge.execute_transport(self.xbmc, 'seek', seconds=resume_pos)
         return {'ok': True, 'playback_mode': new_mode}
 
-    def toggle_playback_mode(self, reopen=True):
+    def toggle_playback_mode(self, reopen=True, hand_off=None):
         current = self.playback_mode()
         nxt = 'video_when_available' if current == 'audio_only' else 'audio_only'
-        return self.set_playback_mode(nxt, reopen=reopen)
+        return self.set_playback_mode(nxt, reopen=reopen, hand_off=hand_off)
 
     def toggle_like(self, data=None):
         data = data or {}

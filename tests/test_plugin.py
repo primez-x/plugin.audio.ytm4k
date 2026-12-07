@@ -203,7 +203,7 @@ class _FakeClient(object):
     def get_radio(self, vid, limit=30):
         return [{'video_id': 'dQw4w9WgXcQ', 'title': 'Radio Pick', 'artist': 'Rick', 'duration': 213}]
 
-    def get_charts(self, country='US'):
+    def get_charts(self, country='US', videos=True):
         return {'songs': [{'video_id': 'khnokW3Mw24', 'title': 'Instant Crush', 'artist': 'Daft Punk', 'duration': 337}]}
 
     def get_liked_songs(self, limit=200):

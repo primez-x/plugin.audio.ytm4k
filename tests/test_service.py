@@ -477,6 +477,8 @@ class ServiceTest(unittest.TestCase):
             home_win=home,
             sync_workers=True,
         )
+        # The open SABR gate warms the QuickJS solver, which needs youtube.com: keep the test offline.
+        svc.js_solver.warm_async = lambda: None
         svc.start_subsystems()
         try:
             self.assertTrue(seen_limits and seen_limits[0] >= 5000)

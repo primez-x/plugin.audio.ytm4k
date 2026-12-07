@@ -27,6 +27,8 @@ CREDS_FILENAME = 'oauth_credentials.json'
 MAX_HISTORY = 500
 MAX_SEARCHES = 50
 STALE_CATALOG_MAX_AGE = 7 * 86400
+# PRAGMA user_version of a database with the complete schema below. Raise the value when the schema changes.
+SCHEMA_VERSION = 1
 _JSON_SEP = (',', ':')
 
 
@@ -114,6 +116,9 @@ class Store(object):
 
     def _init_db(self):
         with self._connect() as conn:
+            # WAL mode and the schema persist in the database file, so each database runs the setup once.
+            if conn.execute('PRAGMA user_version').fetchone()[0] >= SCHEMA_VERSION:
+                return
             conn.execute('PRAGMA journal_mode=WAL')
             conn.executescript(
                 """
@@ -185,6 +190,7 @@ class Store(object):
                 );
                 """
             )
+            conn.execute('PRAGMA user_version = %d' % SCHEMA_VERSION)
 
     # --- Key-Value ---
 

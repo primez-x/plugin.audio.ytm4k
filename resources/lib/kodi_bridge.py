@@ -28,6 +28,8 @@ FAST_PLAY_THRESHOLD = 40
 FILL_BATCH = 25
 # A fill heartbeat older than this means the fill thread died; queue appends stop waiting.
 FILL_STALE_SECONDS = 3.0
+# Store cache key prefix of the tracks a plugin invocation hands to the service for the background fill.
+QUEUE_FILL_KEY_PREFIX = 'queuefill:'
 _PLAY_LOCK = threading.Lock()
 
 
@@ -456,7 +458,22 @@ def build_kodi_listitem(xbmcgui_mod, track, url='', is_playable=True, is_video=F
     return li
 
 
-def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode='audio_only', mode_override=''):
+def _add_tracks(xbmcgui_mod, playlist, chunk, stale, mode_override, want_video):
+    """Append chunk in order; return False when a newer play request took over the playlist."""
+    for track in chunk:
+        if stale():
+            return False
+        url = track_plugin_url(track, mode_override=mode_override)
+        playlist.add(url, build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video))
+    return True
+
+
+def _generation_stale(home_win, gen):
+    return lambda: home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen
+
+
+def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode='audio_only', mode_override='',
+                     hand_off=None):
     """Fast-start playback: clear playlist, add items in list order, start at start_index.
 
     Uses a shared Home window generation token so concurrent invocations across
@@ -465,6 +482,10 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
     starts playback at once, and appends the remaining tracks in background
     batches. The playlist keeps the exact list order, so Previous works and
     remote queue indexes match.
+
+    hand_off(spec, tracks) may take the remaining tracks for fill_playlist() in
+    another interpreter (the service) and return True; a plugin invocation then
+    ends at once, so Kodi can reuse the interpreter.
     """
     norm_list = [t for t in (_fast_track(x) for x in (tracks or [])) if t is not None]
     if not norm_list:
@@ -482,17 +503,7 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
         home_win.setProperty(PLAY_GEN_PROP, gen)
     except Exception:
         home_win = None
-
-    def _stale():
-        return home_win is not None and (home_win.getProperty(PLAY_GEN_PROP) or '') != gen
-
-    def _add_all(playlist, chunk):
-        for track in chunk:
-            if _stale():
-                return False
-            url = track_plugin_url(track, mode_override=mode_override)
-            playlist.add(url, build_kodi_listitem(xbmcgui_mod, track, url=url, is_playable=True, is_video=want_video))
-        return True
+    stale = _generation_stale(home_win, gen)
 
     if len(norm_list) <= FAST_PLAY_THRESHOLD:
         head, deferred = norm_list, []
@@ -514,27 +525,37 @@ def play_tracks_fast(xbmc_mod, xbmcgui_mod, tracks, start_index=0, playback_mode
                 pass
         playlist.clear()
 
-        if not _add_all(playlist, head) or _stale():
+        if not _add_tracks(xbmcgui_mod, playlist, head, stale, mode_override, want_video) or stale():
             return False
         if deferred and home_win is not None:
             home_win.setProperty(PLAY_FILL_PROP, '%s|%.3f' % (gen, time.time()))
         xbmc_mod.Player().play(playlist, startpos=idx)
 
     if deferred:
-        def _populate_rest():
-            try:
-                for start in range(0, len(deferred), FILL_BATCH):
-                    with _PLAY_LOCK:
-                        if not _add_all(xbmc_mod.PlayList(pl_id), deferred[start:start + FILL_BATCH]):
-                            return
-                    if home_win is not None:
-                        home_win.setProperty(PLAY_FILL_PROP, '%s|%.3f' % (gen, time.time()))
-            finally:
-                if home_win is not None and (home_win.getProperty(PLAY_FILL_PROP) or '').split('|', 1)[0] == gen:
-                    home_win.clearProperty(PLAY_FILL_PROP)
-
-        threading.Thread(target=_populate_rest, name='ytm4k-queue-fill', daemon=True).start()
+        spec = {'gen': gen, 'playlist': pl_id, 'mode_override': mode_override, 'video': want_video}
+        if home_win is None or hand_off is None or not hand_off(spec, deferred):
+            threading.Thread(
+                target=fill_playlist,
+                args=(xbmc_mod, xbmcgui_mod, home_win, deferred, gen, pl_id, mode_override, want_video),
+                name='ytm4k-queue-fill', daemon=True,
+            ).start()
     return True
+
+
+def fill_playlist(xbmc_mod, xbmcgui_mod, home_win, tracks, gen, pl_id, mode_override='', want_video=False):
+    """Append the rest of a started list in FILL_BATCH batches while generation gen owns the playlist."""
+    stale = _generation_stale(home_win, gen)
+    try:
+        for start in range(0, len(tracks), FILL_BATCH):
+            if home_win is not None and not stale():
+                home_win.setProperty(PLAY_FILL_PROP, '%s|%.3f' % (gen, time.time()))
+            with _PLAY_LOCK:
+                if not _add_tracks(xbmcgui_mod, xbmc_mod.PlayList(pl_id), tracks[start:start + FILL_BATCH],
+                                   stale, mode_override, want_video):
+                    return
+    finally:
+        if home_win is not None and (home_win.getProperty(PLAY_FILL_PROP) or '').split('|', 1)[0] == gen:
+            home_win.clearProperty(PLAY_FILL_PROP)
 
 
 def _wait_for_fill(xbmcgui_mod):

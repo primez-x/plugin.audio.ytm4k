@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.0" provider-name="primez-x">
+<addon id="plugin.audio.ytm4k" name="YTM4K (YouTube Music)" version="0.5.1" provider-name="primez-x">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="inputstream.adaptive" version="19.0.0"/>
@@ -18,7 +18,15 @@
         <assets>
             <icon>resources/media/icon.png</icon>
         </assets>
-        <news>v0.5.0
+        <news>v0.5.1
+- Start tracks without delay after the add-on was idle for hours or after a YouTube player update: YTM4K keeps the previous player data in use and updates the data in the background.
+- Prepare 256 kbps Premium playback at startup for every account that is not known to lack Premium, and keep 256 kbps playback after a network settings change.
+- Stop the extra 256 kbps request on every track for accounts without YouTube Premium.
+- Keep the Kodi interface smooth while Liked Songs, Playlists, Albums, and Artists refresh in the background, and refresh the four lists at the same time.
+- Start large playlists faster: the background service adds the remaining tracks, so the next menu opens at once.
+- Load only the song chart for Charts and Quick Picks, cut Kodi requests for YouTube app remote updates, and save the listen position on pause, stop, and track change instead of every 30 seconds.
+
+v0.5.0
 - Add lossless per-track volume normalization for Opus streams using YouTube loudness metadata (loudnessDb and trackAbsoluteLoudnessLkfs) applied through the RFC 7845 OpusHead output gain field with zero re-encoding.
 - Add Playback settings for Volume normalization (default On) and Target loudness level (default -23 LUFS to match TV shows and movies, with -20, -18, -16, and -14 LUFS options).
 - Never boost quiet tracks above 0 dB gain so peaks never clip, and apply a safe default attenuation when a track omits loudness metadata.

@@ -6,6 +6,10 @@
     disk in profile_dir/ejs/) and keeps one persistent QuickJS-NG worker alive
     so per-track n and signature solving takes ~4 ms on ARMv7 CoreELEC boxes.
 
+    Expired player metadata stays in use while one background refresh fetches
+    the TV page; a new player version is preprocessed and loaded into a second
+    worker, which replaces the old one only after the new worker is ready.
+
     Pure standard-library Python; zero Kodi imports.
 
     SPDX-License-Identifier: GPL-2.0-only
@@ -32,6 +36,8 @@ TV_USER_AGENT = (
 )
 DEFAULT_TV_CLIENT_VERSION = '7.20261202.16.00'
 PLAYER_META_TTL = 6 * 3600
+# After a failed background refresh, keep the expired metadata this long before the next attempt.
+REFRESH_RETRY_INTERVAL = 600
 HTTP_TIMEOUT = 20
 PREPROCESS_TIMEOUT = 90
 SOLVE_TIMEOUT = 10
@@ -113,9 +119,9 @@ class YouTubeJsSolver(object):
         self._proc = None
         self._stdout_buf = bytearray()
         self._loaded_player_id = ''
-        self._sts = 0
-        self._client_version = ''
-        self._meta_loaded_at = 0.0
+        self._meta = None
+        self._refreshing = False
+        self._retry_at = 0.0
         self._test_mode = False
         self._cached_qjs_path = None
         self._closed = False
@@ -169,23 +175,97 @@ class YouTubeJsSolver(object):
         safe_id = re.sub(r'[^A-Za-z0-9_-]', '_', str(player_id or 'unknown'))
         return os.path.join(self._ejs_dir, 'preprocessed_%s.js' % safe_id)
 
-    def _meta_expired(self, now=None):
+    @staticmethod
+    def _valid_meta(meta):
+        return isinstance(meta, dict) and bool(
+            meta.get('player_id') and meta.get('js_url') and meta.get('sts') and meta.get('client_version'))
+
+    def _meta_expired(self, meta, now=None):
         if self._test_mode:
             return False
         ts = time.time() if now is None else now
-        return (not self._meta_loaded_at) or ((ts - self._meta_loaded_at) >= PLAYER_META_TTL)
+        return (ts - float(meta.get('updated_at') or 0)) >= PLAYER_META_TTL
 
-    def _discover_tv_player(self):
-        now = time.time()
-        if self.store is not None:
+    def _meta_locked(self):
+        """Return usable player metadata, refreshing expired metadata in the background.
+
+        Only a cold start without any stored metadata waits for the network.
+        """
+        meta = self._meta
+        if meta is None and self.store is not None:
             cached = self.store.get_kv('tv_player_meta')
-            if isinstance(cached, dict) and (now - float(cached.get('updated_at') or 0)) < PLAYER_META_TTL:
-                if cached.get('player_id') and cached.get('js_url') and cached.get('sts') and cached.get('client_version'):
-                    self._sts = int(cached['sts'])
-                    self._client_version = str(cached['client_version'])
-                    self._meta_loaded_at = float(cached.get('updated_at') or now)
-                    return cached
+            if self._valid_meta(cached) and os.path.isfile(self._preprocessed_path(cached['player_id'])):
+                meta = self._meta = cached
+        if meta is None:
+            meta = self._fetch_meta(None)
+            self._commit_meta_locked(meta)
+            return meta
+        if self._meta_expired(meta):
+            self._schedule_refresh_locked()
+        return meta
 
+    def _commit_meta_locked(self, meta):
+        self._meta = meta
+        if self.store is not None:
+            self.store.set_kv('tv_player_meta', meta)
+        self._prune_preprocessed(meta['player_id'])
+
+    def _schedule_refresh_locked(self):
+        if self._refreshing or self._closed or time.time() < self._retry_at:
+            return
+        self._refreshing = True
+        threading.Thread(target=self._refresh_worker, name='ytm4k-js-refresh', daemon=True).start()
+
+    def refresh_if_stale(self):
+        """Start a background metadata refresh when the metadata expired; never blocks."""
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if self._meta is not None and self._meta_expired(self._meta):
+                self._schedule_refresh_locked()
+        finally:
+            self._lock.release()
+
+    def _refresh_worker(self):
+        new_proc = None
+        try:
+            with self._lock:
+                prev = self._meta
+            meta = self._fetch_meta(prev)
+            new_buf = bytearray()
+            while True:
+                with self._lock:
+                    if self._closed:
+                        return
+                    live = self._proc is not None and self._proc.poll() is None
+                    if new_proc is not None or not live or self._loaded_player_id == meta['player_id']:
+                        old_proc = None
+                        if new_proc is not None:
+                            old_proc = self._proc
+                            self._proc, self._stdout_buf = new_proc, new_buf
+                            self._loaded_player_id = meta['player_id']
+                            new_proc = None
+                        # The old player file goes only now: until the swap the old worker may need a restart.
+                        self._commit_meta_locked(meta)
+                        break
+                # A new player version: load the new worker outside the lock while the old worker keeps solving.
+                new_proc = self._start_daemon(meta['player_id'], new_buf)
+            if old_proc is not None:
+                self._terminate(old_proc)
+            self._log('Refreshed YouTube TV player metadata (%s)' % meta['player_id'])
+        except Exception as exc:
+            with self._lock:
+                self._retry_at = time.time() + REFRESH_RETRY_INTERVAL
+            self._log('JS solver refresh failed, keeping the previous player: %s' % exc)
+        finally:
+            if new_proc is not None:
+                self._terminate(new_proc)
+            with self._lock:
+                self._refreshing = False
+
+    def _fetch_meta(self, prev):
+        """Fetch the TV page and, for a new player version, the player script; never touches live state."""
+        now = time.time()
         html = self._fetcher(TV_PAGE_URL)
         m_js = _JS_URL_RE.search(html)
         if not m_js:
@@ -200,32 +280,38 @@ class YouTubeJsSolver(object):
 
         pre_path = self._preprocessed_path(player_id)
         sts = 0
-        if os.path.isfile(pre_path) and self.store is not None:
+        if prev is None and self.store is not None:
             prev = self.store.get_kv('tv_player_meta') or {}
-            if prev.get('player_id') == player_id and prev.get('sts'):
-                sts = int(prev['sts'])
+        if os.path.isfile(pre_path) and isinstance(prev, dict) and prev.get('player_id') == player_id and prev.get('sts'):
+            sts = int(prev['sts'])
 
-        player_js = ''
         if not sts or not os.path.isfile(pre_path):
             player_js = self._fetcher(js_url)
             m_sts = _STS_RE.search(player_js)
             sts = int(m_sts.group(1)) if m_sts else 20788
-
-        meta = {
+            if not os.path.isfile(pre_path):
+                self._preprocess_player(player_id, player_js)
+        return {
             'player_id': player_id,
             'js_url': js_url,
             'sts': sts,
             'client_version': client_version,
             'updated_at': now,
         }
-        self._sts = sts
-        self._client_version = client_version
-        self._meta_loaded_at = now
-        if self.store is not None:
-            self.store.set_kv('tv_player_meta', meta)
-        if not os.path.isfile(pre_path):
-            self._preprocess_player(player_id, player_js)
-        return meta
+
+    def _prune_preprocessed(self, keep_player_id):
+        """Delete cached preprocessed players other than the one the live worker uses."""
+        keep_name = os.path.basename(self._preprocessed_path(keep_player_id))
+        try:
+            names = os.listdir(self._ejs_dir)
+        except OSError:
+            return
+        for fname in names:
+            if fname.startswith('preprocessed_') and fname.endswith('.js') and fname != keep_name:
+                try:
+                    os.unlink(os.path.join(self._ejs_dir, fname))
+                except OSError:
+                    pass
 
     def _preprocess_player(self, player_id, player_js):
         qjs = self._stage_qjs()
@@ -281,22 +367,15 @@ class YouTubeJsSolver(object):
         with open(tmp, 'w', encoding='utf-8') as fh:
             fh.write(preprocessed)
         os.replace(tmp, target)
-        # Prune older cached preprocessed player versions.
-        keep_name = os.path.basename(target)
-        for fname in os.listdir(self._ejs_dir):
-            if fname.startswith('preprocessed_') and fname.endswith('.js') and fname != keep_name:
-                try:
-                    os.unlink(os.path.join(self._ejs_dir, fname))
-                except OSError:
-                    pass
         self._log('Preprocessed YouTube TV player %s (%d bytes)' % (player_id, len(preprocessed)))
 
-    def _readline_timeout(self, proc, timeout):
-        """Read one UTF-8 line from proc.stdout within timeout seconds using selectors."""
-        nl = self._stdout_buf.find(b'\n')
+    @staticmethod
+    def _readline_timeout(proc, timeout, buf):
+        """Read one UTF-8 line from proc.stdout (buffered in buf) within timeout seconds."""
+        nl = buf.find(b'\n')
         if nl != -1:
-            line = bytes(self._stdout_buf[:nl + 1])
-            del self._stdout_buf[:nl + 1]
+            line = bytes(buf[:nl + 1])
+            del buf[:nl + 1]
             return line.decode('utf-8', 'replace')
         fd = proc.stdout.fileno()
         deadline = time.monotonic() + float(timeout)
@@ -311,39 +390,66 @@ class YouTubeJsSolver(object):
                     raise SolverError('QuickJS daemon timed out after %.1fs' % float(timeout))
                 chunk = os.read(fd, 4096)
                 if not chunk:
-                    if self._stdout_buf:
-                        line = bytes(self._stdout_buf)
-                        self._stdout_buf.clear()
+                    if buf:
+                        line = bytes(buf)
+                        buf.clear()
                         return line.decode('utf-8', 'replace')
                     return ''
-                self._stdout_buf.extend(chunk)
-                nl = self._stdout_buf.find(b'\n')
+                buf.extend(chunk)
+                nl = buf.find(b'\n')
                 if nl != -1:
-                    line = bytes(self._stdout_buf[:nl + 1])
-                    del self._stdout_buf[:nl + 1]
+                    line = bytes(buf[:nl + 1])
+                    del buf[:nl + 1]
                     return line.decode('utf-8', 'replace')
+
+    @staticmethod
+    def _terminate(proc):
+        for pipe in (proc.stdin, proc.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
 
     def _stop_daemon_locked(self):
         proc = self._proc
         self._proc = None
         self._loaded_player_id = ''
-        self._stdout_buf.clear()
+        self._stdout_buf = bytearray()
         if proc is not None:
-            for pipe in (proc.stdin, proc.stdout):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
+            self._terminate(proc)
+
+    def _start_daemon(self, player_id, buf):
+        """Start a QuickJS worker for player_id and return the process once the worker prints READY."""
+        qjs = self._stage_qjs()
+        pre_path = self._preprocessed_path(player_id)
+        if not os.path.isfile(pre_path):
+            raise SolverError('Preprocessed player missing for %s' % player_id)
+        proc = subprocess.Popen(
+            [qjs, '--module', self._daemon_script_path(), pre_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        try:
+            ready = self._readline_timeout(proc, DAEMON_START_TIMEOUT, buf).strip()
+        except Exception:
+            self._terminate(proc)
+            raise
+        if ready != 'READY':
+            self._terminate(proc)
+            raise SolverError('QuickJS daemon failed to start')
+        return proc
 
     def _ensure_daemon_locked(self, player_id):
         if self._closed:
@@ -351,29 +457,9 @@ class YouTubeJsSolver(object):
         if self._proc is not None and self._proc.poll() is None and self._loaded_player_id == player_id:
             return
         self._stop_daemon_locked()
-        qjs = self._stage_qjs()
-        pre_path = self._preprocessed_path(player_id)
-        if not os.path.isfile(pre_path):
-            raise SolverError('Preprocessed player missing for %s' % player_id)
-        daemon_path = self._daemon_script_path()
-        proc = subprocess.Popen(
-            [qjs, '--module', daemon_path, pre_path],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            bufsize=0,
-        )
-        try:
-            ready = self._readline_timeout(proc, DAEMON_START_TIMEOUT).strip()
-        except Exception:
-            self._proc = proc
-            self._stop_daemon_locked()
-            raise
-        if ready != 'READY':
-            self._proc = proc
-            self._stop_daemon_locked()
-            raise SolverError('QuickJS daemon failed to start')
-        self._proc = proc
+        buf = bytearray()
+        self._proc = self._start_daemon(player_id, buf)
+        self._stdout_buf = buf
         self._loaded_player_id = player_id
 
     def load_preprocessed_for_test(self, player_id, script_text):
@@ -382,31 +468,30 @@ class YouTubeJsSolver(object):
             target = self._preprocessed_path(player_id)
             with open(target, 'w', encoding='utf-8') as fh:
                 fh.write(script_text)
-            self._sts = 20788
             self._test_mode = True
-            self._meta_loaded_at = time.time()
+            self._meta = {
+                'player_id': player_id,
+                'js_url': '',
+                'sts': 20788,
+                'client_version': DEFAULT_TV_CLIENT_VERSION,
+                'updated_at': time.time(),
+            }
             self._ensure_daemon_locked(player_id)
 
     def get_sts(self):
         with self._lock:
-            if self._sts and not self._meta_expired():
-                return self._sts
-            meta = self._discover_tv_player()
-            return int(meta.get('sts') or 20788)
+            return int(self._meta_locked().get('sts') or 20788)
 
     def get_client_version(self):
         with self._lock:
-            if self._client_version and not self._meta_expired():
-                return self._client_version
-            meta = self._discover_tv_player()
-            return str(meta.get('client_version') or DEFAULT_TV_CLIENT_VERSION)
+            return str(self._meta_locked().get('client_version') or DEFAULT_TV_CLIENT_VERSION)
 
     def warm(self):
         """Ensure TV player script is preprocessed and the QuickJS daemon is warm."""
         with self._lock:
             if self._closed or not self.has_qjs_binary():
                 return False
-            meta = self._discover_tv_player()
+            meta = self._meta_locked()
             self._ensure_daemon_locked(meta['player_id'])
             return True
 
@@ -427,18 +512,14 @@ class YouTubeJsSolver(object):
         with self._lock:
             if self._closed:
                 raise SolverError('JS solver closed')
-            if not self._loaded_player_id or self._meta_expired():
-                meta = self._discover_tv_player()
-                player_id = meta['player_id']
-            else:
-                player_id = self._loaded_player_id
+            player_id = self._meta_locked()['player_id']
             wire = (json.dumps(payload, separators=(',', ':')) + '\n').encode('utf-8')
             for attempt in range(2):
                 self._ensure_daemon_locked(player_id)
                 try:
                     self._proc.stdin.write(wire)
                     self._proc.stdin.flush()
-                    raw = self._readline_timeout(self._proc, SOLVE_TIMEOUT)
+                    raw = self._readline_timeout(self._proc, SOLVE_TIMEOUT, self._stdout_buf)
                     if not raw:
                         raise SolverError('QuickJS daemon closed unexpectedly')
                     data = json.loads(raw)

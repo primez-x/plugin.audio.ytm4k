@@ -336,8 +336,7 @@ def _find(obj, keys):
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            items = list(node.items())
-            for key, value in reversed(items):
+            for key, value in reversed(node.items()):
                 if key in key_set and isinstance(value, dict):
                     stack.append((_MATCH_SENTINEL, key, value))
                 elif isinstance(value, (dict, list)):
@@ -359,8 +358,7 @@ def _first(obj, key):
             value = node.get(key)
             if isinstance(value, (dict, list)) and value:
                 return value
-            values = list(node.values())
-            for child in reversed(values):
+            for child in reversed(node.values()):
                 if isinstance(child, (dict, list)):
                     stack.append(child)
         elif isinstance(node, list):
@@ -379,8 +377,7 @@ def _find_album_playlist_id(data):
     while stack:
         node = stack.pop()
         if isinstance(node, dict):
-            values = list(node.values())
-            for val in reversed(values):
+            for val in reversed(node.values()):
                 if isinstance(val, str):
                     if 'OLAK5uy_' in val:
                         match = _ALBUM_PLAYLIST_RE.search(val)
@@ -696,17 +693,45 @@ def _next_token(data, shelf_keys=None):
         return '', False
     wanted = shelf_keys | {'appendContinuationItemsAction'} if isinstance(shelf_keys, frozenset) else frozenset(shelf_keys) | {'appendContinuationItemsAction'}
     for _, shelf in _find(data, wanted):
-        for entry in _list(shelf.get('continuations')):
-            for name in ('nextContinuationData', 'nextRadioContinuationData'):
-                token = _str(_get(entry, name, 'continuation'))
-                if token:
-                    return token, True
-        for item in reversed(_list(shelf.get('contents') or shelf.get('continuationItems'))):
-            command = _first(_get(item, 'continuationItemRenderer'), 'continuationCommand')
-            token = _str(_get(command, 'token'))
-            if token:
-                return token, False
+        token = _shelf_token(shelf, shelf.get('contents') or shelf.get('continuationItems'))
+        if token[0]:
+            return token
     return '', False
+
+
+def _shelf_token(shelf, items):
+    """Return (token, legacy) for the next page of one shelf or grid."""
+    for entry in _list(shelf.get('continuations')):
+        for name in ('nextContinuationData', 'nextRadioContinuationData'):
+            token = _str(_get(entry, name, 'continuation'))
+            if token:
+                return token, True
+    for item in reversed(_list(items)):
+        command = _first(_get(item, 'continuationItemRenderer'), 'continuationCommand')
+        token = _str(_get(command, 'token'))
+        if token:
+            return token, False
+    return '', False
+
+
+def _tv_grid(data):
+    """Return the tile grid of a TVHTML5 library page or continuation, or None for another layout."""
+    grid = _get(data, 'continuationContents', 'gridContinuation')
+    if isinstance(grid, dict):
+        return grid
+    content = _get(data, 'contents', 'tvBrowseRenderer', 'content')
+    grid = _get(content, 'tvSurfaceContentRenderer', 'content', 'gridRenderer')
+    if not isinstance(grid, dict):
+        grid = _get(content, 'gridRenderer')
+    return grid if isinstance(grid, dict) else None
+
+
+def _tv_next_token(data, _shelf_keys=None):
+    """Next-page token of a TVHTML5 library page: the grid's own token, else the generic walk."""
+    grid = _tv_grid(data)
+    if grid is None:
+        return _next_token(data, None)
+    return _shelf_token(grid, grid.get('items'))
 
 
 def _header(data):
@@ -903,15 +928,28 @@ def _parse_account_menu(data):
     return {'name': name, 'handle': handle, 'premium': premium}
 
 
+def _premium_formats(player):
+    """Return (audio formats, 256 kbps Premium audio formats) of an OK player response."""
+    if not isinstance(player, dict) or _get(player, 'playabilityStatus', 'status') != 'OK':
+        return [], []
+    audio = [fmt for fmt in _list(_get(player, 'streamingData', 'adaptiveFormats'))
+             if isinstance(fmt, dict) and _str(fmt.get('mimeType')).startswith('audio/')]
+    premium = [fmt for fmt in audio
+               if fmt.get('itag') in PREMIUM_AUDIO_ITAGS or _int(fmt.get('bitrate')) >= 220000]
+    return audio, premium
+
+
 class YTMClient(object):
     """YouTube Music catalog, account, and playback resolution."""
 
-    def __init__(self, language='en', region='US', oauth=None, opener=None, get_opener=None):
+    def __init__(self, language='en', region='US', oauth=None, opener=None, get_opener=None, log=None):
         self.language = language or 'en'
         self.region = region or 'US'
         self.oauth = oauth
         self._opener = opener or _default_opener
         self._get_opener = get_opener
+        self._log = log or (lambda msg: None)
+        self._tv_layout_logged = False
 
     # --- Transport ---
 
@@ -942,13 +980,13 @@ class YTMClient(object):
             raise InnertubeError('%s %s returned no JSON object' % (client_name, endpoint))
         return data
 
-    def _pages(self, client_name, endpoint, payload, shelf_keys, token=None):
+    def _pages(self, client_name, endpoint, payload, shelf_keys, token=None, next_token=_next_token):
         """Yield the first response and each continuation page of the given shelves."""
         data = self._post(client_name, endpoint, payload, token=token)
         seen = set()
         for _ in range(MAX_PAGES):
             yield data
-            continuation, legacy = _next_token(data, shelf_keys)
+            continuation, legacy = next_token(data, shelf_keys)
             if not continuation or continuation in seen:
                 return
             seen.add(continuation)
@@ -1009,8 +1047,11 @@ class YTMClient(object):
                 break
         return results
 
-    def get_charts(self, country=None):
-        """Chart songs, videos, artists, and chart playlists for a country code."""
+    def get_charts(self, country=None, videos=True):
+        """Chart songs, videos, artists, and chart playlists for a country code.
+
+        With videos=False the video chart playlist loads only when no song chart exists.
+        """
         payload = {'browseId': 'FEmusic_charts'}
         if country:
             payload['formData'] = {'selectedValues': [country]}
@@ -1033,7 +1074,7 @@ class YTMClient(object):
         # Since 2024 the song and video charts are playlists on the charts page.
         for key, pattern in (('songs', _SONGS_CHART_RE), ('songs', _TRENDING_CHART_RE),
                              ('videos', _VIDEOS_CHART_RE), ('videos', _TRENDING_CHART_RE)):
-            if charts[key]:
+            if charts[key] or (key == 'videos' and not videos and charts['songs']):
                 continue
             playlist = next((entry for entry in charts['playlists']
                              if pattern.search(entry['title'])), None)
@@ -1342,10 +1383,20 @@ class YTMClient(object):
         kinds = ('artist', 'channel') if kind == 'artist' else (kind,)
         known = stop_ids if isinstance(stop_ids, (set, frozenset)) else (set(stop_ids) if stop_ids else None)
         out, seen = [], set()
-        for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token):
+        for page in self._pages('tvhtml5', 'browse', {'browseId': browse_id}, None, token=token,
+                                next_token=_tv_next_token):
+            # TV library pages run to megabytes: read the tile grid instead of walking the whole response.
+            grid = _tv_grid(page)
+            if grid is None:
+                if not self._tv_layout_logged:
+                    self._tv_layout_logged = True
+                    self._log('Unknown TV library page layout for %s; parsing the whole response' % browse_id)
+                raws = _items(page)
+            else:
+                raws = _items(_list(grid.get('items')))
             page_count = 0
             page_new = 0
-            for raw in _items(page):
+            for raw in raws:
                 if raw['kind'] not in kinds or raw['id'] in seen:
                     continue
                 entry = _track(raw) if kind == 'track' else _collection(raw, kind)
@@ -1516,45 +1567,28 @@ class YTMClient(object):
         if not token:
             return 'unknown'
         data, _cv = self._tv_player_request(probe_video_id, token, js_solver=js_solver)
-        if not isinstance(data, dict) or _get(data, 'playabilityStatus', 'status') != 'OK':
-            return 'unknown'
-        audio_formats = [
-            fmt for fmt in _list(_get(data, 'streamingData', 'adaptiveFormats'))
-            if isinstance(fmt, dict) and _str(fmt.get('mimeType')).startswith('audio/')
-        ]
+        audio_formats, premium_formats = _premium_formats(data)
         if not audio_formats:
             return 'unknown'
-        has_premium = any(
-            fmt.get('itag') in PREMIUM_AUDIO_ITAGS or _int(fmt.get('bitrate')) >= 220000
-            for fmt in audio_formats
-        )
-        return 'yes' if has_premium else 'no'
+        return 'yes' if premium_formats else 'no'
 
     def resolve_tv_premium_audio(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=True):
         """Try authenticated TVHTML5 player for 256 kbps Premium audio (itag 774 / 141)."""
+        return self._tv_premium_audio(video_id, preferred_codec, js_solver, allow_sabr)[0]
+
+    def _tv_premium_audio(self, video_id, preferred_codec, js_solver, allow_sabr):
+        """Return (stream info or None, True when the player answered OK with audio but no 256 kbps format)."""
         token = self._tv_token()
         if not token:
-            return None
+            return None, False
         preferred = 'aac' if preferred_codec == 'aac' else 'opus'
         data, client_version = self._tv_player_request(video_id, token, js_solver=js_solver)
-        if not isinstance(data, dict) or _get(data, 'playabilityStatus', 'status') != 'OK':
-            return None
+        audio_formats, premium_formats = _premium_formats(data)
+        if not premium_formats:
+            return None, bool(audio_formats)
 
         streaming = _dict(data.get('streamingData'))
-        audio_formats = [
-            fmt for fmt in _list(streaming.get('adaptiveFormats'))
-            if isinstance(fmt, dict) and _str(fmt.get('mimeType')).startswith('audio/')
-        ]
-        if not audio_formats:
-            return None
-
         rank = self._audio_rank_key(preferred)
-        premium_formats = [
-            fmt for fmt in audio_formats
-            if fmt.get('itag') in PREMIUM_AUDIO_ITAGS or _int(fmt.get('bitrate')) >= 220000
-        ]
-        if not premium_formats:
-            return None
 
         best = min(premium_formats, key=rank)
         itag = best.get('itag')
@@ -1586,7 +1620,7 @@ class YTMClient(object):
                 'client': 'tvhtml5',
                 'transport': 'direct',
                 'tier': 'premium_256k',
-            }
+            }, False
 
         cipher = _str(best.get('signatureCipher') or best.get('cipher'))
         if cipher and js_solver is not None:
@@ -1604,7 +1638,7 @@ class YTMClient(object):
                     'client': 'tvhtml5',
                     'transport': 'direct',
                     'tier': 'premium_256k',
-                }
+                }, False
             except Exception:
                 pass
 
@@ -1620,7 +1654,7 @@ class YTMClient(object):
                 try:
                     sabr_url = js_solver.decipher_url(sabr_url)
                 except Exception:
-                    return None
+                    return None, False
             return {
                 'transport': 'sabr',
                 'sabr_url': sabr_url,
@@ -1640,8 +1674,8 @@ class YTMClient(object):
                 'headers': {'User-Agent': TV_PLAYER_USER_AGENT},
                 'client': 'tvhtml5',
                 'tier': 'premium_256k',
-            }
-        return None
+            }, False
+        return None, False
 
     def resolve_standard_audio_stream(self, video_id, preferred_codec='opus'):
         """Resolve signed-out direct audio stream (Opus ~165 kbps / AAC ~131 kbps)."""
@@ -1677,16 +1711,20 @@ class YTMClient(object):
         raise InnertubeError('No playable audio stream for %s' % video_id)
 
     def resolve_audio_stream(self, video_id, preferred_codec='opus', js_solver=None, allow_sabr=False):
+        """Resolve 256 kbps Premium audio when allowed, else standard audio.
+
+        A standard result carries premium_absent=True when the TV player answered OK without any
+        256 kbps format, so the caller can check whether the account has Premium at all.
+        """
+        premium_absent = False
         if allow_sabr and self._signed_in():
-            premium = self.resolve_tv_premium_audio(
-                video_id,
-                preferred_codec=preferred_codec,
-                js_solver=js_solver,
-                allow_sabr=True,
-            )
+            premium, premium_absent = self._tv_premium_audio(video_id, preferred_codec, js_solver, True)
             if premium is not None:
                 return premium
-        return self.resolve_standard_audio_stream(video_id, preferred_codec=preferred_codec)
+        info = self.resolve_standard_audio_stream(video_id, preferred_codec=preferred_codec)
+        if premium_absent:
+            info['premium_absent'] = True
+        return info
 
     def resolve_video_playback(self, video_id):
         for client_name, data in self.player_responses(video_id):

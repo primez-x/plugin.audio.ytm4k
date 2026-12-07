@@ -43,6 +43,8 @@ import store as store_mod  # noqa: E402
 
 ADDON_ID = 'plugin.audio.ytm4k'
 LIST_SNAPSHOT_TTL = 1800
+# The service reads a handed-off queue fill within seconds; the entry expires if the service never does.
+QUEUE_FILL_TTL = 600
 
 
 def _kodi_major(xbmc_mod):
@@ -282,6 +284,7 @@ class YTMPlugin(object):
             language=self.addon.getSetting('language') or 'en',
             region=self.addon.getSetting('region') or 'US',
             oauth=self.oauth,
+            log=self._log,
         )
         self.ctrl = ctrl_mod.YTMController(
             store=self.store,
@@ -374,6 +377,25 @@ class YTMPlugin(object):
             self.xbmc, 'JSONRPC.NotifyAll',
             {'sender': ADDON_ID, 'message': 'SyncLibrary', 'data': payload},
         )
+
+    def _hand_off_queue_fill(self, spec, tracks):
+        """Let the running service append the rest of a started list, so this invocation ends at once.
+
+        Kodi waits for every thread of an invocation before the interpreter can serve the next one.
+        """
+        if not self.home.getProperty('YTM4K.HttpPort'):
+            return False
+        key = kodi_bridge.QUEUE_FILL_KEY_PREFIX + spec['gen']
+        try:
+            self.store.cache_set(key, tracks, ttl=QUEUE_FILL_TTL)
+        except Exception as exc:
+            self._log('Queue hand-off to the service failed: %s' % exc, self.xbmc.LOGWARNING)
+            return False
+        sent = kodi_bridge.jsonrpc(
+            self.xbmc, 'JSONRPC.NotifyAll',
+            {'sender': ADDON_ID, 'message': 'FillQueue', 'data': dict(spec, key=key)},
+        )
+        return sent == 'OK'
 
     def _end_dir(self, handle, succeeded=True, cache_to_disc=False):
         try:
@@ -1072,6 +1094,7 @@ class YTMPlugin(object):
                 kodi_bridge.play_tracks_fast(
                     self.xbmc, self.xbmcgui, tracks, start_index=idx,
                     playback_mode=self.ctrl.playback_mode(),
+                    hand_off=self._hand_off_queue_fill,
                 )
             return
 
@@ -1105,7 +1128,7 @@ class YTMPlugin(object):
             return
 
         if first == 'toggle_mode':
-            res = self.ctrl.toggle_playback_mode(reopen=True)
+            res = self.ctrl.toggle_playback_mode(reopen=True, hand_off=self._hand_off_queue_fill)
             self._notify('Playback mode: %s' % res['playback_mode'])
             self.xbmc.executebuiltin('Container.Refresh')
             return
